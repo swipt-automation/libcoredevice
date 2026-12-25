@@ -3,6 +3,7 @@ package apps
 import (
 	"context"
 	"fmt"
+	"syscall"
 
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/swipt-automation/libcoredevice"
@@ -14,6 +15,7 @@ const (
 	serviceName   = "com.apple.coredevice.appservice"
 	streamFeature = "com.apple.coredevice.feature.streamapplist"
 	launchFeature = "com.apple.coredevice.feature.launchapplication"
+	signalFeature = "com.apple.coredevice.feature.sendsignaltoprocess"
 )
 
 type App struct {
@@ -90,6 +92,19 @@ func Launch(ctx context.Context, device *coredevice.Device, options LaunchOption
 	})
 	if err != nil {
 		return E.Cause(err, "apps: launch ", options.BundleID)
+	}
+	return nil
+}
+
+// The request follows idevice d32c818,
+// idevice/src/services/core_device/app_service.rs:343-359.
+func Signal(ctx context.Context, device *coredevice.Device, pid uint64, signal syscall.Signal) error {
+	_, err := device.InvokeFeature(ctx, serviceName, signalFeature, map[string]any{
+		"process": map[string]any{"processIdentifier": int64(pid)},
+		"signal":  int64(signal),
+	})
+	if err != nil {
+		return E.Cause(err, "apps: signal process ", pid)
 	}
 	return nil
 }
