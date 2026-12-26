@@ -114,6 +114,8 @@ type Tunnel struct {
 	logger        logger.ContextLogger
 	device        *tun.MemoryTun
 	stack         *tun.Go
+	udpAccess     sync.RWMutex
+	udpConns      map[uint16]*UDPConn
 	// sing-tun calls the Outbound callback serially from one goroutine
 	// (sing-tun v0.9.7-0.20261224151349-44768507daec, tun_memory.go:70-76;
 	// tun_memory_queue.go:28-40, 138-153).
@@ -150,6 +152,7 @@ func start(conn net.Conn, reader *bufio.Reader, parameters *Parameters, logger l
 		parameters:    parameters,
 		clientAddress: parameters.ClientAddress.As16(),
 		logger:        logger,
+		udpConns:      make(map[uint16]*UDPConn),
 		done:          make(chan struct{}),
 	}
 	t.device = tun.NewMemoryTun(tun.MemoryTunOptions{
@@ -223,14 +226,19 @@ func (t *Tunnel) write(data []byte) bool {
 func (t *Tunnel) readLoop() {
 	packets := make([]*buf.Buffer, 0, batchSize)
 	for {
-		packet, err := t.readPacket()
+		packet, err := t.peekPacket()
 		if err != nil {
 			buf.ReleaseMulti(packets)
 			t.fail(E.Cause(err, "read from tunnel"))
 			return
 		}
-		packets = append(packets, packet)
-		if len(packets) < batchSize && t.hasPacket() {
+		if !t.deliverDirect(packet) {
+			buffer := buf.NewSize(len(packet))
+			buffer.Write(packet)
+			packets = append(packets, buffer)
+		}
+		t.reader.Discard(len(packet))
+		if len(packets) == 0 || len(packets) < batchSize && t.hasPacket() {
 			continue
 		}
 		err = t.deliver(packets)
@@ -242,7 +250,7 @@ func (t *Tunnel) readLoop() {
 	}
 }
 
-func (t *Tunnel) readPacket() (*buf.Buffer, error) {
+func (t *Tunnel) peekPacket() ([]byte, error) {
 	header, err := t.reader.Peek(ipv6HeaderLength)
 	if err != nil {
 		return nil, err
@@ -250,14 +258,7 @@ func (t *Tunnel) readPacket() (*buf.Buffer, error) {
 	if header[0]>>4 != 6 {
 		return nil, E.New("not an IPv6 packet (version ", header[0]>>4, ")")
 	}
-	length := packetLength(header)
-	packet := buf.NewSize(length)
-	_, err = packet.ReadFullFrom(t.reader, length)
-	if err != nil {
-		packet.Release()
-		return nil, err
-	}
-	return packet, nil
+	return t.reader.Peek(packetLength(header))
 }
 
 func (t *Tunnel) hasPacket() bool {
@@ -293,6 +294,7 @@ func (t *Tunnel) fail(err error) {
 		t.logger.Debug("tunnel closed: ", err)
 		t.err = err
 		close(t.done)
+		t.closeUDP(err)
 		t.conn.Close()
 		t.stack.Close()
 		t.device.Close()

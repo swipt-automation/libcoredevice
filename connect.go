@@ -72,18 +72,26 @@ func DialRemotePairing(ctx context.Context, options RemotePairingOptions) (*Tran
 
 func DialLockdown(ctx context.Context, options lockdown.Options) (*Transport, error) {
 	client := lockdown.NewClient(options)
-	heartbeat, err := client.StartHeartbeat(ctx)
-	if err != nil {
-		return nil, E.Cause(err, "start lockdown heartbeat")
+	var session controlSession
+	// macOS usbmuxd answers the heartbeat of devices it reaches over the
+	// network, keeping their services open (iOS 18.6.2 22G100).
+	if !options.USBMux {
+		heartbeat, err := client.StartHeartbeat(ctx)
+		if err != nil {
+			return nil, E.Cause(err, "start lockdown heartbeat")
+		}
+		session = heartbeat
 	}
 	conn, err := client.DialService(ctx, coreDeviceProxy)
 	if err != nil {
-		heartbeat.Close()
+		if session != nil {
+			session.Close()
+		}
 		return nil, err
 	}
 	return &Transport{
 		Conn:       conn,
-		session:    heartbeat,
+		session:    session,
 		mtu:        tunnelMTU(options.Record.UDID),
 		clientName: options.ClientName,
 		identity:   handshakeIdentity(options.ClientName, options.Record.HostID),
@@ -93,8 +101,12 @@ func DialLockdown(ctx context.Context, options lockdown.Options) (*Transport, er
 
 // vphone guests are built with chip ID 0xFE01, which their UDID starts with
 // (vphone-cli 8c3630c7, Research/Guest/xcode_install_signature_gate.md).
+func IsGuest(udid string) bool {
+	return strings.HasPrefix(udid, "0000FE01-")
+}
+
 func tunnelMTU(udid string) int {
-	if strings.HasPrefix(udid, "0000FE01-") {
+	if IsGuest(udid) {
 		return tunnel.GuestMTU
 	}
 	return tunnel.DefaultMTU

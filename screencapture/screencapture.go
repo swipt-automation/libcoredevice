@@ -8,13 +8,27 @@ import (
 	"image/png"
 
 	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/sagernet/sing/common/logger"
 	"github.com/swipt-automation/libcoredevice"
+	"github.com/swipt-automation/libcoredevice/display"
 )
 
 const (
 	serviceName = "com.apple.coredevice.screencaptureservice"
 	feature     = "com.apple.coredevice.feature.capturescreenshot"
 )
+
+func CapturePNG(ctx context.Context, device *coredevice.Device) ([]byte, error) {
+	displays, err := display.New(ctx, device, logger.NOP()).Displays(ctx)
+	if err != nil {
+		return nil, E.Cause(err, "screencapture: read the displays")
+	}
+	shown, found := display.Active(displays)
+	if !found {
+		return nil, E.New("screencapture: the device lists no usable screen among its ", len(displays), " displays")
+	}
+	return CaptureDisplay(ctx, device, shown)
+}
 
 // CaptureScreenshotInput decodes an optional displayUniqueID and a
 // requestedFormat, a ScreenshotImageFormat whose only case is "png", and
@@ -25,22 +39,10 @@ const (
 // unturned for an unknown orientation or when the turned bitmap cannot be made
 // (DDI 27B48 dtscreencaptured 0x10000fca8, 0x100010f38, 0x1000135cc,
 // 0x100014bd0).
-func CapturePNG(ctx context.Context, device *coredevice.Device) ([]byte, error) {
-	shown, err := activeDisplay(ctx, device)
-	if err != nil {
-		return nil, E.Cause(err, "screencapture: read the displays")
-	}
-	input := map[string]any{"requestedFormat": "png"}
-	if shown.uniqueID != "" {
-		input["displayUniqueID"] = shown.uniqueID
-	}
-	output, err := device.InvokeFeature(ctx, serviceName, feature, input)
+func CaptureDisplay(ctx context.Context, device *coredevice.Device, shown display.DisplayInfo) ([]byte, error) {
+	picture, err := capture(ctx, device, shown.UniqueID)
 	if err != nil {
 		return nil, err
-	}
-	picture, _ := output["image"].([]byte)
-	if len(picture) == 0 {
-		return nil, E.New("screencapture: no image in reply")
 	}
 	return upright(picture, shown)
 }
@@ -50,16 +52,16 @@ func CapturePNG(ctx context.Context, device *coredevice.Device) ([]byte, error) 
 // dtscreencaptured 0x100010f4c..0x100010f94, 0x100012588). The picture of
 // the inner display of an iPhone Duo at rot90 comes unturned, a quarter turn
 // counterclockwise of its interface (iOS 27.2 24B91020).
-func upright(picture []byte, shown display) ([]byte, error) {
-	clockwise := shown.orientation == "rot90"
-	if !clockwise && shown.orientation != "rot270" || shown.width == shown.height {
+func upright(picture []byte, shown display.DisplayInfo) ([]byte, error) {
+	clockwise := shown.CurrentOrientation == "rot90"
+	if !clockwise && shown.CurrentOrientation != "rot270" || shown.Width == shown.Height {
 		return picture, nil
 	}
 	size, err := png.DecodeConfig(bytes.NewReader(picture))
 	if err != nil {
 		return nil, E.Cause(err, "screencapture: read the screenshot")
 	}
-	if size.Width != shown.width || size.Height != shown.height {
+	if size.Width != shown.Width || size.Height != shown.Height {
 		return picture, nil
 	}
 	decoded, err := png.Decode(bytes.NewReader(picture))

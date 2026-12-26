@@ -12,6 +12,8 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
+const Service = "com.apple.afc"
+
 // The packet format, operations, file modes and status codes follow go-ios
 // 6910f3b, ios/afc/afc.go:4-22 and ios/afc/client.go:494-499, and go-ios
 // 63c0d57, ios/afc/errors.go:17 and ios/afc/client.go:440-461.
@@ -20,12 +22,16 @@ const (
 	headerLength = 40
 	chunkLength  = 1 << 20
 
-	operationStatus     = 0x01
-	operationRemovePath = 0x08
-	operationOpen       = 0x0D
-	operationWrite      = 0x10
-	operationClose      = 0x14
+	operationStatus        = 0x01
+	operationRemovePath    = 0x08
+	operationMakeDirectory = 0x09
+	operationFileInfo      = 0x0A
+	operationOpen          = 0x0D
+	operationRead          = 0x0F
+	operationWrite         = 0x10
+	operationClose         = 0x14
 
+	modeRead  = 1
 	modeWrite = 3
 
 	statusObjectNotFound = 8
@@ -114,16 +120,22 @@ func (c *Client) readHeader(header []byte) error {
 	}
 }
 
-func (c *Client) Upload(ctx context.Context, path string, source io.Reader) error {
+func (c *Client) MakeDirectory(ctx context.Context, path string) error {
 	return c.use(ctx, func() error {
-		handle, err := c.open(path)
-		if err != nil {
-			return err
-		}
-		err = c.write(handle, source)
-		_, closeErr := c.request(operationClose, handle, nil)
-		return E.Errors(err, closeErr)
+		_, err := c.request(operationMakeDirectory, append([]byte(path), 0), nil)
+		return err
 	})
+}
+
+func (c *Client) Exists(ctx context.Context, path string) (bool, error) {
+	err := c.use(ctx, func() error {
+		_, err := c.request(operationFileInfo, append([]byte(path), 0), nil)
+		return err
+	})
+	if status, failed := errors.AsType[StatusError](err); failed && status == statusObjectNotFound {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 func (c *Client) Remove(ctx context.Context, path string) error {
@@ -149,34 +161,61 @@ func (c *Client) use(ctx context.Context, operate func() error) error {
 	return err
 }
 
-func (c *Client) open(path string) ([]byte, error) {
-	arguments := make([]byte, 8, 8+len(path)+1)
-	binary.LittleEndian.PutUint64(arguments, modeWrite)
-	handle, err := c.request(operationOpen, append(append(arguments, path...), 0), nil)
+func (c *Client) Upload(ctx context.Context, path string, source io.Reader) error {
+	return c.withFile(ctx, path, modeWrite, func(handle []byte) error {
+		buffer := make([]byte, chunkLength)
+		for {
+			length, readErr := source.Read(buffer)
+			if length > 0 {
+				_, err := c.request(operationWrite, handle, buffer[:length])
+				if err != nil {
+					return err
+				}
+			}
+			if readErr == io.EOF {
+				return nil
+			}
+			if readErr != nil {
+				return readErr
+			}
+		}
+	})
+}
+
+func (c *Client) ReadFile(ctx context.Context, path string) ([]byte, error) {
+	read := make([]byte, 16)
+	binary.LittleEndian.PutUint64(read[8:], chunkLength)
+	var content []byte
+	err := c.withFile(ctx, path, modeRead, func(handle []byte) error {
+		copy(read, handle)
+		for {
+			chunk, err := c.request(operationRead, read, nil)
+			if err != nil || len(chunk) == 0 {
+				return err
+			}
+			content = append(content, chunk...)
+		}
+	})
 	if err != nil {
 		return nil, err
 	}
-	if len(handle) < 8 {
-		return nil, E.New("afc: open ", path, ": short handle")
-	}
-	return handle[:8], nil
+	return content, nil
 }
 
-func (c *Client) write(handle []byte, source io.Reader) error {
-	buffer := make([]byte, chunkLength)
-	for {
-		length, readErr := source.Read(buffer)
-		if length > 0 {
-			_, err := c.request(operationWrite, handle, buffer[:length])
-			if err != nil {
-				return err
-			}
+func (c *Client) withFile(ctx context.Context, path string, mode uint64, use func(handle []byte) error) error {
+	return c.use(ctx, func() error {
+		arguments := make([]byte, 8, 8+len(path)+1)
+		binary.LittleEndian.PutUint64(arguments, mode)
+		handle, err := c.request(operationOpen, append(append(arguments, path...), 0), nil)
+		if err != nil {
+			return err
 		}
-		if readErr == io.EOF {
-			return nil
+		if len(handle) < 8 {
+			return E.New("afc: open ", path, ": short handle")
 		}
-		if readErr != nil {
-			return readErr
-		}
-	}
+		handle = handle[:8]
+		err = use(handle)
+		_, closeErr := c.request(operationClose, handle, nil)
+		return E.Errors(err, closeErr)
+	})
 }

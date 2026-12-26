@@ -5,12 +5,9 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"syscall"
 
-	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/swipt-automation/libcoredevice"
-	"github.com/swipt-automation/libcoredevice/apps"
 )
 
 const pageSize = 16 << 10
@@ -21,46 +18,62 @@ type MemoryRange struct {
 }
 
 func EnableJIT(ctx context.Context, device *coredevice.Device, pid uint64, memory []MemoryRange) error {
+	if client := device.Proxy(); client != nil {
+		return client.Call(ctx, enableJIT, jitRequest{PID: pid, Memory: memory}, nil)
+	}
+	release, err := debuggers.For(device).beginEnable(ctx, pid)
+	if err != nil {
+		return err
+	}
+	defer release()
 	c, err := dial(ctx, device)
 	if err != nil {
 		return err
 	}
 	stop := context.AfterFunc(ctx, func() { c.conn.Close() })
-	err = c.enableJIT(pid, memory)
+	_, err = c.attach(pid)
+	if err == nil {
+		err = c.prepare(memory)
+	}
 	stop()
-	c.conn.Close()
-	// To detach, debugserver clears the SIGSTOP of the process with PT_THUPDATE and the signal -1, which XNU refuses, so the
-	// process can stop after the detach (LLVM e57516a, lldb/tools/debugserver/source/MacOSX/MachProcess.mm:1955-1987;
-	// xnu-12377.1.9, bsd/kern/mach_process.c:481-486).
-	signalErr := apps.Signal(ctx, device, pid, syscall.SIGCONT)
+	detachErr := c.detach(device, pid)
 	if err != nil {
 		return E.Errors(ctx.Err(), E.Cause(err, "debugserver: enable JIT for process ", pid))
 	}
-	return signalErr
+	return detachErr
 }
 
-func (c *client) enableJIT(pid uint64, memory []MemoryRange) error {
-	var pages []string
+func (c *client) attach(pid uint64) (string, error) {
+	packet := "vAttach;" + strconv.FormatUint(pid, 16)
+	replies, err := c.exchange(packet)
+	if err != nil {
+		return "", err
+	}
+	if !strings.HasPrefix(replies[0], "T") && !strings.HasPrefix(replies[0], "S") {
+		return "", replyError(packet, replies[0])
+	}
+	return replies[0], nil
+}
+
+func (c *client) prepare(memory []MemoryRange) error {
+	var reads []string
 	for _, it := range memory {
 		for page := it.Start &^ (pageSize - 1); page < it.End; page += pageSize {
-			pages = append(pages, fmt.Sprintf("%x,1", page))
+			reads = append(reads, fmt.Sprintf("m%x,1", page))
 		}
 	}
-	attach := "vAttach;" + strconv.FormatUint(pid, 16)
-	reads := common.Map(pages, func(it string) string { return "m" + it })
-	replies, err := c.exchange(append([]string{attach}, reads...)...)
+	if len(reads) == 0 {
+		return nil
+	}
+	replies, err := c.exchange(reads...)
 	if err != nil {
 		return err
 	}
-	if !strings.HasPrefix(replies[0], "T") {
-		return replyError(attach, replies[0])
-	}
-	writes := make([]string, len(pages))
-	for i, content := range replies[1:] {
+	for i, content := range replies {
 		if len(content) != 2 {
-			return E.Errors(replyError(reads[i], content), c.commands("D"))
+			return replyError(reads[i], content)
 		}
-		writes[i] = "M" + pages[i] + ":" + content
+		reads[i] = "M" + reads[i][1:] + ":" + content
 	}
-	return c.commands(append(writes, "D")...)
+	return c.commands(reads...)
 }

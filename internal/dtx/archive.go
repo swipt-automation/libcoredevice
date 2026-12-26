@@ -1,7 +1,10 @@
 package dtx
 
 import (
+	"maps"
 	"reflect"
+	"slices"
+	"strconv"
 
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -9,7 +12,13 @@ import (
 	"howett.net/plist"
 )
 
-func marshalArchive(value any) ([]byte, error) {
+type Object struct {
+	ClassName       string
+	Fields          map[string]any
+	PrimitiveFields []string
+}
+
+func MarshalArchive(value any) ([]byte, error) {
 	e := archiveEncoder{objects: []any{"$null"}, classes: make(map[string]plist.UID)}
 	root, err := e.encode(reflect.ValueOf(value))
 	if err != nil {
@@ -58,6 +67,14 @@ func (e *archiveEncoder) encode(value reflect.Value) (plist.UID, error) {
 	if (value.Kind() == reflect.Map || value.Kind() == reflect.Slice || value.Kind() == reflect.Pointer) && value.IsNil() {
 		return 0, nil
 	}
+	if value.CanInterface() {
+		switch object := value.Interface().(type) {
+		case Object:
+			return e.object(object)
+		case *Object:
+			return e.object(*object)
+		}
+	}
 	if primitive, ok := archivePrimitive(value); ok {
 		return e.append(primitive), nil
 	}
@@ -82,6 +99,34 @@ func archivePrimitive(value reflect.Value) (any, bool) {
 		}
 	}
 	return nil, false
+}
+
+func (e *archiveEncoder) object(value Object) (plist.UID, error) {
+	for _, name := range value.PrimitiveFields {
+		if _, exists := value.Fields[name]; !exists {
+			return 0, E.New("dtx: missing primitive archive field ", strconv.Quote(name))
+		}
+	}
+	object := make(map[string]any, len(value.Fields)+1)
+	uid := e.append(object)
+	object["$class"] = e.class(value.ClassName)
+	for _, name := range slices.Sorted(maps.Keys(value.Fields)) {
+		field := reflect.ValueOf(value.Fields[name])
+		if slices.Contains(value.PrimitiveFields, name) {
+			var ok bool
+			object[name], ok = archivePrimitive(field)
+			if !ok {
+				return 0, E.New("dtx: unsupported primitive archive field ", strconv.Quote(name))
+			}
+		} else {
+			var err error
+			object[name], err = e.encode(field)
+			if err != nil {
+				return 0, err
+			}
+		}
+	}
+	return uid, nil
 }
 
 func (e *archiveEncoder) collection(value reflect.Value) (plist.UID, error) {
@@ -127,7 +172,7 @@ func (e *archiveEncoder) collection(value reflect.Value) (plist.UID, error) {
 	return uid, nil
 }
 
-func unmarshalArchive(data []byte) (any, error) {
+func UnmarshalArchive(data []byte) (any, error) {
 	plistValue, err := decodeBinaryPlist(data)
 	if err != nil {
 		return nil, err

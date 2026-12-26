@@ -231,7 +231,7 @@ func (c *Client) ddiCryptex(ctx context.Context) (map[string]any, error) {
 // routine, including install (pymobiledevice3 9c33842,
 // pymobiledevice3/services/cryptexd.py:395-409,494-507).
 func (c *Client) invokeCryptexd(ctx context.Context, routine string, argv map[string]any, send func(conn *xpc.Conn) error) (map[string]any, error) {
-	conn, err := c.dialXPC(ctx, cryptexService)
+	conn, err := c.device.DialXPC(ctx, cryptexService)
 	if err != nil {
 		return nil, E.Cause(err, "imagemounter")
 	}

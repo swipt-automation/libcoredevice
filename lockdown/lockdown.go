@@ -17,10 +17,19 @@ import (
 
 const Port = 62078
 
+// pymobiledevice3 reaches remotepairingdeviced's RPPairing control channel
+// through this lockdownd service, where pair-setup needs no consent on the
+// device (pymobiledevice3 9c33842,
+// pymobiledevice3/remote/tunnel_service.py:1370-1393).
+const RemotePairing = "com.apple.dt.remotepairingdeviced.lockdown"
+
+var ErrInvalidService = E.New("InvalidService")
+
 type Options struct {
 	ClientName string
 	Dial       func(ctx context.Context, port uint16) (net.Conn, error)
 	Record     *PairRecord
+	USBMux     bool
 	Logger     logger.ContextLogger
 }
 
@@ -45,6 +54,41 @@ func (c *Client) Probe(ctx context.Context) error {
 	}
 	if reply["Type"] != "com.apple.mobile.lockdown" {
 		return E.New("lockdown QueryType: unexpected type ", fmt.Sprint(reply["Type"]))
+	}
+	return nil
+}
+
+func (c *Client) GetValue(ctx context.Context, key string) (any, error) {
+	conn, err := c.options.Dial(ctx, Port)
+	if err != nil {
+		return nil, E.Cause(err, "connect to lockdown")
+	}
+	defer conn.Close()
+	reply, err := c.request(ctx, plistconn.New(conn), "GetValue", map[string]any{"Key": key})
+	if err != nil {
+		return nil, E.Cause(err, key)
+	}
+	return reply["Value"], nil
+}
+
+func (c *Client) SetValue(ctx context.Context, domain, key string, value any) error {
+	conn, err := c.options.Dial(ctx, Port)
+	if err != nil {
+		return E.Cause(err, "connect to lockdown")
+	}
+	defer conn.Close()
+	session, err := c.startSession(ctx, conn)
+	if err != nil {
+		return err
+	}
+	_, err = c.request(ctx, session, "SetValue", map[string]any{
+		"ProtocolVersion": "2",
+		"Domain":          domain,
+		"Key":             key,
+		"Value":           value,
+	})
+	if err != nil {
+		return E.Cause(err, key)
 	}
 	return nil
 }
@@ -120,6 +164,9 @@ func (c *Client) request(ctx context.Context, conn *plistconn.Conn, request stri
 		return nil, E.Cause(err, "lockdown ", request)
 	}
 	if failure, failed := reply["Error"]; failed {
+		if failure == "InvalidService" {
+			return nil, E.Cause(ErrInvalidService, "lockdown ", request)
+		}
 		return nil, E.New("lockdown ", request, ": ", fmt.Sprint(failure))
 	}
 	return reply, nil

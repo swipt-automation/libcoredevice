@@ -5,12 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/swipt-automation/libcoredevice"
 	"github.com/swipt-automation/libcoredevice/afc"
 	"github.com/swipt-automation/libcoredevice/internal/plistconn"
 )
+
+const Service = "com.apple.mobile.house_arrest"
 
 var ErrRefused = E.New("house_arrest refused to open the container")
 
@@ -38,11 +41,11 @@ func UseDocuments(ctx context.Context, device *coredevice.Device, bundleID strin
 // their way (iOS 27.4 24D5036l), so a connection that ends without an answer is
 // followed by a request on its own.
 func vend(ctx context.Context, device *coredevice.Device, command, bundleID string, use func(files *afc.Client) error) error {
-	conn, err := request(ctx, device, command, bundleID)
+	request := vendRequest{command, bundleID}
+	conn, err := request.open(ctx, device)
 	if err != nil {
-		return err
+		return E.Cause(err, "house_arrest: ", command, " of ", bundleID)
 	}
-	defer conn.Close()
 	err = use(afc.NewBeforeReply(conn, func(reader io.Reader) error {
 		var reply map[string]any
 		err := plistconn.Read(reader, &reply)
@@ -51,45 +54,35 @@ func vend(ctx context.Context, device *coredevice.Device, command, bundleID stri
 		}
 		return refusal(reply, command, bundleID)
 	}))
+	conn.Close()
 	if err == nil || ctx.Err() != nil || errors.Is(err, ErrRefused) {
 		return err
 	}
 	if _, answered := errors.AsType[afc.StatusError](err); answered {
 		return err
 	}
-	refused := ask(ctx, device, command, bundleID)
-	if errors.Is(refused, ErrRefused) {
-		return refused
+	raw, dialErr := request.open(ctx, device)
+	if dialErr != nil {
+		return err
+	}
+	defer raw.Close()
+	var reply map[string]any
+	if replyErr := plistconn.New(raw).Receive(ctx, &reply); replyErr == nil {
+		if refused := refusal(reply, command, bundleID); refused != nil {
+			return refused
+		}
 	}
 	return err
 }
 
-func ask(ctx context.Context, device *coredevice.Device, command, bundleID string) error {
-	conn, err := request(ctx, device, command, bundleID)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
+func VendContainer(ctx context.Context, conn net.Conn, bundleID string) error {
+	const command = "VendContainer"
 	var reply map[string]any
-	err = conn.Receive(ctx, &reply)
+	err := plistconn.New(conn).Request(ctx, map[string]any{"Command": command, "Identifier": bundleID}, &reply)
 	if err != nil {
-		return err
+		return E.Cause(err, "house_arrest: ", command, " of ", bundleID)
 	}
 	return refusal(reply, command, bundleID)
-}
-
-func request(ctx context.Context, device *coredevice.Device, command, bundleID string) (*plistconn.Conn, error) {
-	raw, err := device.DialLockdownService(ctx, "com.apple.mobile.house_arrest")
-	if err != nil {
-		return nil, E.Cause(err, "house_arrest: ", command, " of ", bundleID)
-	}
-	conn := plistconn.New(raw)
-	err = conn.Send(ctx, map[string]any{"Command": command, "Identifier": bundleID})
-	if err != nil {
-		conn.Close()
-		return nil, E.Cause(err, "house_arrest: ", command, " of ", bundleID)
-	}
-	return conn, nil
 }
 
 func refusal(reply map[string]any, command, bundleID string) error {

@@ -114,7 +114,7 @@ func (c *Client) withMounter(ctx context.Context, use func(conn *mounterConn) er
 		mounter.conn = plistconn.New(conn)
 		closer = conn
 	case errors.Is(err, coredevice.ErrServiceNotFound) && c.device.HasService(mounterBridgeService):
-		mounter.bridge, err = c.dialXPC(ctx, mounterBridgeService)
+		mounter.bridge, err = c.device.DialXPC(ctx, mounterBridgeService)
 		closer = mounter.bridge
 	}
 	if err != nil {
@@ -127,18 +127,6 @@ func (c *Client) withMounter(ctx context.Context, use func(conn *mounterConn) er
 		return E.Cause(ctx.Err(), "imagemounter: image mounter")
 	}
 	return err
-}
-
-func (c *Client) dialXPC(ctx context.Context, service string) (*xpc.Conn, error) {
-	conn, err := c.device.DialService(ctx, service)
-	if err != nil {
-		return nil, err
-	}
-	xpcConn, err := xpc.NewConn(ctx, conn, c.logger)
-	if err != nil {
-		return nil, E.Cause(err, "connect to ", service)
-	}
-	return xpcConn, nil
 }
 
 type mounterConn struct {

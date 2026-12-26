@@ -1,6 +1,7 @@
 package plistconn
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -82,9 +83,21 @@ func Read(reader io.Reader, message any) error {
 	if err != nil {
 		return err
 	}
+	// CFPropertyList leaves the characters that XML 1.0 excludes in its strings,
+	// such as the SerialString of a power adapter (iOS 27.4 24D5036l).
+	if bytes.HasPrefix(data, []byte("<?xml")) {
+		data = bytes.Map(xmlCharacter, data)
+	}
 	_, err = plist.Unmarshal(data, message)
 	if err != nil {
 		return E.Cause(err, "decode message")
 	}
 	return nil
+}
+
+func xmlCharacter(r rune) rune {
+	if r < ' ' && r != '\t' && r != '\n' && r != '\r' || r == '\uFFFE' || r == '\uFFFF' {
+		return -1
+	}
+	return r
 }

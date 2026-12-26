@@ -9,53 +9,45 @@ import (
 )
 
 const (
-	serviceName       = "com.apple.instruments.dtservicehub"
-	deviceInfoService = "com.apple.instruments.server.services.deviceinfo"
+	serviceName = "com.apple.instruments.dtservicehub"
 	// pymobiledevice3 requests channels with codes counting up from 1
 	// (pymobiledevice3 cae0191, pymobiledevice3/dtx/connection.py:84, 274-285).
-	deviceInfoChannel = 1
+	serviceChannel = 1
 )
 
-// A process holds foregroundRunning when its task is running and scheduled
-// and its endowment namespaces hold the one tested (DVTInstrumentsFoundation
-// 24B5110a 0x262bdb224, 0x262bdab28..0x262bdab80). SpringBoard held it
-// throughout; an app held it in the app switcher and under Control Center, but
-// not under Notification Center, and both apps held it while one replaced the
-// other (iOS 27.3 24C5037i).
-func ForegroundApps(ctx context.Context, device *coredevice.Device) ([]string, error) {
+func dial(ctx, owner context.Context, device *coredevice.Device, service string, handler dtx.Handler) (*dtx.Conn, error) {
 	raw, err := device.DialService(ctx, serviceName)
 	if err != nil {
 		return nil, E.Cause(err, "instruments: connect")
 	}
-	conn, err := dtx.NewConn(ctx, raw)
+	conn, err := dtx.NewConn(owner, raw, handler)
 	if err != nil {
-		raw.Close()
 		return nil, E.Cause(err, "instruments: initialize DTX")
 	}
-	defer conn.Close()
+	// pymobiledevice3 announces these capabilities without asking for a reply
+	// (pymobiledevice3 cae0191, pymobiledevice3/dtx/connection.py:59-62,
+	// pymobiledevice3/dtx/service.py:530-532).
 	err = conn.Notify(ctx, 0, "_notifyOfPublishedCapabilities:", map[string]any{
 		"com.apple.private.DTXBlockCompression": int64(0), "com.apple.private.DTXConnection": int64(1),
 	})
 	if err != nil {
+		conn.Close()
 		return nil, E.Cause(err, "instruments: announce capabilities")
 	}
-	_, err = conn.Invoke(ctx, 0, "_requestChannelWithCode:identifier:", dtx.Int32(deviceInfoChannel), deviceInfoService)
+	_, err = conn.Invoke(ctx, 0, "_requestChannelWithCode:identifier:", dtx.Int32(serviceChannel), service)
 	if err != nil {
-		return nil, E.Cause(err, "instruments: open ", deviceInfoService)
+		conn.Close()
+		return nil, E.Cause(err, "instruments: open ", service)
 	}
-	value, err := conn.Invoke(ctx, deviceInfoChannel, "runningProcesses")
-	if err != nil {
-		return nil, E.Cause(err, "instruments: list processes")
+	return conn, nil
+}
+
+func unsigned(value any) (uint64, bool) {
+	switch value := value.(type) {
+	case uint64:
+		return value, true
+	case int64:
+		return uint64(value), value >= 0
 	}
-	processes, _ := value.([]any)
-	var bundleIDs []string
-	for _, item := range processes {
-		process, _ := item.(map[string]any)
-		bundleID, _ := process["bundleIdentifier"].(string)
-		foreground, _ := process["foregroundRunning"].(bool)
-		if foreground && bundleID != "" {
-			bundleIDs = append(bundleIDs, bundleID)
-		}
-	}
-	return bundleIDs, nil
+	return 0, false
 }

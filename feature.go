@@ -11,14 +11,7 @@ import (
 	"github.com/google/uuid"
 )
 
-type FeatureError struct {
-	Feature string
-	levels  []nserror.Level
-}
-
-func (e *FeatureError) Error() string {
-	return e.Feature + ": " + nserror.Describe(e.levels)
-}
+type FeatureError = nserror.FeatureError
 
 // pymobiledevice3 uses CoreDevice 629.3 and DDI protocol 2 (pymobiledevice3
 // 1146717, pymobiledevice3/remote/core_device/core_device_service.py:10-19, 78-79).
@@ -28,44 +21,52 @@ var coreDeviceVersion = map[string]any{
 	"stringValue":             "629.3",
 }
 
-func featureRequest(feature string, input map[string]any) map[string]any {
-	return map[string]any{
+func FeatureRequest(deviceIdentifier, feature, action string, input map[string]any) map[string]any {
+	request := map[string]any{
 		"CoreDevice.CoreDeviceDDIProtocolVersion": int64(2),
 		"CoreDevice.action":                       map[string]any{},
 		"CoreDevice.coreDeviceVersion":            coreDeviceVersion,
-		"CoreDevice.deviceIdentifier":             uuid.NewString(),
+		"CoreDevice.deviceIdentifier":             deviceIdentifier,
 		"CoreDevice.featureIdentifier":            feature,
 		"CoreDevice.input":                        input,
 		"CoreDevice.invocationIdentifier":         uuid.NewString(),
 	}
+	if action != "" {
+		request["CoreDevice.actionIdentifier"] = action
+	}
+	return request
+}
+
+func InvokeFeature(ctx context.Context, conn *xpc.Conn, deviceIdentifier, feature, action string, input map[string]any) (map[string]any, error) {
+	reply, err := conn.Request(ctx, FeatureRequest(deviceIdentifier, feature, action, input))
+	if ctx.Err() != nil {
+		err = context.Cause(ctx)
+	}
+	if err != nil {
+		return nil, E.Cause(err, feature)
+	}
+	return FeatureOutput(feature, reply)
 }
 
 func (d *Device) InvokeFeature(ctx context.Context, service, feature string, input map[string]any) (map[string]any, error) {
-	conn, err := d.dialXPC(ctx, service)
+	conn, err := d.DialXPC(ctx, service)
 	if err != nil {
 		return nil, E.Cause(err, feature)
 	}
 	defer conn.Close()
-	reply, err := conn.Request(ctx, featureRequest(feature, input))
-	if err != nil {
-		if ctx.Err() != nil {
-			err = context.Cause(ctx)
-		}
-		return nil, E.Cause(err, feature)
-	}
-	return featureOutput(feature, reply)
+	return InvokeFeature(ctx, conn, uuid.NewString(), feature, "", input)
 }
 
 // The input and the streaming side channel follow pymobiledevice3 90b8d44,
 // pymobiledevice3/remote/core_device/app_service.py:41-54 and
 // pymobiledevice3/remote/core_device/core_device_service.py:46-63, 95-135.
 func (d *Device) InvokeStreamingFeature(ctx context.Context, service, feature string, input map[string]any) ([]any, error) {
-	conn, err := d.dialXPC(ctx, service)
+	conn, err := d.DialXPC(ctx, service)
 	if err != nil {
 		return nil, E.Cause(err, feature)
 	}
 	defer conn.Close()
-	err = conn.SendContext(ctx, featureRequest(feature, map[string]any{
+	err = conn.SendContext(ctx, FeatureRequest(uuid.NewString(), feature, "", map[string]any{
 		"actualInput": input,
 		"streamProxy": map[string]any{"sideChannel": uuid.New()},
 	}), true)
@@ -83,7 +84,7 @@ func (d *Device) InvokeStreamingFeature(ctx context.Context, service, feature st
 		}
 		status, isStatus := message.Body["CoreDevice.XPCMessageKey.sideChannelStatus"].(map[string]any)
 		if !isStatus {
-			_, err = featureOutput(feature, message.Body)
+			_, err = FeatureOutput(feature, message.Body)
 			if err != nil {
 				return nil, err
 			}
@@ -109,7 +110,7 @@ func (d *Device) InvokeStreamingFeature(ctx context.Context, service, feature st
 // 0x1aa85c); only its NSUnderlyingError chain names
 // FBSOpenApplicationServiceErrorDomain 1 and FBSOpenApplicationErrorDomain 4
 // (iOS 27.2 24B115).
-func featureOutput(feature string, reply map[string]any) (map[string]any, error) {
+func FeatureOutput(feature string, reply map[string]any) (map[string]any, error) {
 	if output, isDictionary := reply["CoreDevice.output"].(map[string]any); isDictionary {
 		return output, nil
 	}
@@ -117,10 +118,14 @@ func featureOutput(feature string, reply map[string]any) (map[string]any, error)
 	if !isDictionary {
 		return nil, E.New(feature, ": unexpected reply: ", fmt.Sprint(reply))
 	}
-	return nil, &FeatureError{Feature: feature, levels: nserror.Chain(nsError)}
+	result := &FeatureError{Feature: feature, Levels: nserror.Chain(nsError)}
+	if len(result.Levels) > 0 {
+		result.Code = result.Levels[0].Code
+	}
+	return nil, result
 }
 
-func (d *Device) dialXPC(ctx context.Context, service string) (*xpc.Conn, error) {
+func (d *Device) DialXPC(ctx context.Context, service string) (*xpc.Conn, error) {
 	conn, err := d.DialService(ctx, service)
 	if err != nil {
 		return nil, err

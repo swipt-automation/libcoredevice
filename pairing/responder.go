@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"math/big"
 	"net"
 	"slices"
 	"strconv"
@@ -44,6 +45,7 @@ const (
 
 type ResponderOptions struct {
 	HostName string
+	OnPIN    func(pin string)
 	Previous *Record
 	Logger   logger.ContextLogger
 }
@@ -114,17 +116,22 @@ func (r *Responder) ServiceName() string {
 
 // idevice advertises these TXT keys with flags=1
 // (idevice 3854a5d, idevice/src/remote_pairing/responder.rs:94-108).
+func (r *Responder) TXT() map[string]string {
+	return map[string]string{
+		"name":       r.options.HostName,
+		"identifier": r.identity.Identifier,
+		"authTag":    base64.StdEncoding.EncodeToString(bonjourAuthTag(r.identity.HostIRK, r.identity.Identifier)),
+		"model":      responderModel,
+		"flags":      "1",
+		"ver":        strconv.Itoa(responderWireProtocolVersion),
+		"minVer":     strconv.Itoa(responderMinimumWireless),
+	}
+}
+
 func (r *Responder) TXTRecord() []byte {
 	var record []byte
-	for _, entry := range []string{
-		"name=" + r.options.HostName,
-		"identifier=" + r.identity.Identifier,
-		"authTag=" + base64.StdEncoding.EncodeToString(bonjourAuthTag(r.identity.HostIRK, r.identity.Identifier)),
-		"model=" + responderModel,
-		"flags=1",
-		"ver=" + strconv.Itoa(responderWireProtocolVersion),
-		"minVer=" + strconv.Itoa(responderMinimumWireless),
-	} {
+	for key, value := range r.TXT() {
+		entry := key + "=" + value
 		record = append(append(record, byte(len(entry))), entry...)
 	}
 	return record
@@ -199,20 +206,22 @@ func (r *Responder) Accept(ctx context.Context) (*Record, error) {
 
 func (r *Responder) serve(state *acceptState, netConn net.Conn) {
 	r.logger.Debug("pairing connection from ", netConn.RemoteAddr())
-	addresses, err := net.InterfaceAddrs()
-	if err != nil {
-		netConn.Close()
-		state.report(acceptResult{err: E.Cause(err, "list interface addresses")})
-		return
-	}
-	remote := netConn.RemoteAddr().(*net.TCPAddr).IP
-	if !slices.ContainsFunc(addresses, func(address net.Addr) bool {
-		network, isNetwork := address.(*net.IPNet)
-		return isNetwork && network.IP.Equal(remote)
-	}) {
-		netConn.Close()
-		r.logger.Debug("pairing connection from ", netConn.RemoteAddr(), " refused: another device")
-		return
+	if r.options.OnPIN == nil {
+		addresses, err := net.InterfaceAddrs()
+		if err != nil {
+			netConn.Close()
+			state.report(acceptResult{err: E.Cause(err, "list interface addresses")})
+			return
+		}
+		remote := netConn.RemoteAddr().(*net.TCPAddr).IP
+		if !slices.ContainsFunc(addresses, func(address net.Addr) bool {
+			network, isNetwork := address.(*net.IPNet)
+			return isNetwork && network.IP.Equal(remote)
+		}) {
+			netConn.Close()
+			r.logger.Debug("pairing connection from ", netConn.RemoteAddr(), " refused: another device")
+			return
+		}
 	}
 	stopClose := context.AfterFunc(state.ctx, func() { netConn.Close() })
 	c := newConn(netConn, originDevice)
@@ -317,7 +326,7 @@ func (r *Responder) handshake(c *conn) error {
 			"minimumSupportedWireProtocolVersion": responderMinimumWireProtocol,
 			"deviceOptions": object{
 				"allowsPairSetup":                 true,
-				"allowsPinlessPairing":            true,
+				"allowsPinlessPairing":            r.options.OnPIN == nil,
 				"allowsIncomingTunnelConnections": false,
 				"allowsUpgradeOfLockdownPairings": false,
 				"allowsSharingSensitiveInfo":      false,
@@ -334,7 +343,15 @@ func (r *Responder) handshake(c *conn) error {
 }
 
 func (r *Responder) pairSetup(state *acceptState, c *conn) (*Record, uint64, error) {
-	server := newSRPServer(pinlessSetupCode)
+	pin := pinlessSetupCode
+	if r.options.OnPIN != nil {
+		number, err := rand.Int(rand.Reader, big.NewInt(1000000))
+		if err != nil {
+			return nil, 0, err
+		}
+		pin = fmt.Sprintf("%06d", number.Int64())
+	}
+	server := newSRPServer(pin)
 	state.access.Lock()
 	if state.ctx.Err() != nil {
 		state.access.Unlock()
@@ -342,6 +359,9 @@ func (r *Responder) pairSetup(state *acceptState, c *conn) (*Record, uint64, err
 	}
 	state.attempt++
 	attempt := state.attempt
+	if r.options.OnPIN != nil {
+		r.options.OnPIN(pin)
+	}
 	state.access.Unlock()
 	record, err := r.pairSetupSteps(c, server)
 	if err != nil {
@@ -398,7 +418,7 @@ func (r *Responder) pairSetupSteps(c *conn, server *srpServer) (*Record, error) 
 	if err != nil {
 		return nil, E.Cause(err, "parse M5")
 	}
-	m6, err := identityTLV(&record, key, r.options.HostName)
+	m6, err := identityTLV(&record, key, accessorySignLabels, r.options.HostName)
 	if err != nil {
 		return nil, err
 	}

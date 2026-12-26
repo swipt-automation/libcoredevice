@@ -20,6 +20,7 @@ const (
 	maxFragmentSize    = 128 << 10
 	maxFragmentCount   = 1024
 	messageOK          = 0
+	messageData        = 1
 	messageDispatch    = 2
 	messageObject      = 3
 	messageError       = 4
@@ -170,7 +171,7 @@ func writeMessage(writer io.Writer, m message) error {
 }
 
 func dispatchMessage(channel int32, selector string, args []any) (*message, error) {
-	payload, err := marshalArchive(selector)
+	payload, err := MarshalArchive(selector)
 	if err != nil {
 		return nil, err
 	}
@@ -190,28 +191,33 @@ func dispatchMessage(channel int32, selector string, args []any) (*message, erro
 	return &message{channel: channel, body: body}, nil
 }
 
-func decodeReply(body []byte) (kind byte, payload any, err error) {
+func decodeMessage(body []byte) (byte, any, []any, error) {
 	if len(body) < payloadHeaderSize {
-		return 0, nil, E.New("short message payload header")
+		return 0, nil, nil, E.New("short message payload header")
 	}
-	kind = body[0]
+	kind := body[0]
 	auxSize := binary.LittleEndian.Uint32(body[4:8])
 	totalSize := binary.LittleEndian.Uint32(body[8:12])
-	if body[1] != 0 || body[2] != 0 || body[3] != 0 || totalSize != uint32(len(body)-payloadHeaderSize) || auxSize > totalSize {
-		return 0, nil, E.New("invalid or unsupported message payload header")
+	if kind > 5 || body[1] != 0 || body[2] != 0 || body[3] != 0 || totalSize != uint32(len(body)-payloadHeaderSize) || auxSize > totalSize {
+		return 0, nil, nil, E.New("invalid or unsupported message payload header")
 	}
-	if kind != messageOK && kind != messageObject && kind != messageError {
-		return 0, nil, E.New("unexpected reply type ", kind)
-	}
-	data := body[payloadHeaderSize+int(auxSize):]
-	if len(data) == 0 {
-		return kind, nil, nil
-	}
-	payload, err = unmarshalArchive(data)
+	args, err := decodeArguments(body[payloadHeaderSize : payloadHeaderSize+int(auxSize)])
 	if err != nil {
-		return 0, nil, E.Cause(err, "decode message payload")
+		return 0, nil, nil, err
 	}
-	return kind, payload, nil
+	// A DATA message carries raw bytes, which a tap streams its records in
+	// (pymobiledevice3 9537c0a, pymobiledevice3/dtx/channel.py:49, 184;
+	// pymobiledevice3/services/dvt/instruments/tap.py:32-34).
+	var payload any
+	if data := body[payloadHeaderSize+int(auxSize):]; kind == messageData {
+		payload = append([]byte(nil), data...)
+	} else if len(data) != 0 {
+		payload, err = UnmarshalArchive(data)
+		if err != nil {
+			return 0, nil, nil, E.Cause(err, "decode message payload")
+		}
+	}
+	return kind, payload, args, nil
 }
 
 // Arguments travel as one primitive dictionary of null-keyed values, with an
@@ -234,7 +240,7 @@ func encodeArguments(args []any) ([]byte, error) {
 		var encoded []byte
 		var err error
 		if arg != nil {
-			encoded, err = marshalArchive(arg)
+			encoded, err = MarshalArchive(arg)
 			if err != nil {
 				return nil, err
 			}
@@ -245,4 +251,63 @@ func encodeArguments(args []any) ([]byte, error) {
 	}
 	binary.LittleEndian.PutUint64(data[8:16], uint64(len(data)-16))
 	return data, nil
+}
+
+func decodeArguments(data []byte) ([]any, error) {
+	if len(data) == 0 {
+		return nil, nil
+	}
+	le := binary.LittleEndian
+	if len(data) < 16 || le.Uint32(data[:4])&0xff != 0xf0 || le.Uint64(data[8:16]) != uint64(len(data)-16) {
+		return nil, E.New("invalid auxiliary dictionary")
+	}
+	data = data[16:]
+	var args []any
+	for len(data) != 0 {
+		if len(data) < 8 || le.Uint32(data[:4])&0xff != 10 || len(args) >= 4096 {
+			return nil, E.New("invalid auxiliary argument")
+		}
+		kind := le.Uint32(data[4:8]) & 0xff
+		data = data[8:]
+		var value any
+		switch kind {
+		case 10:
+		case 1, 2:
+			if len(data) < 4 || le.Uint32(data[:4]) > uint32(len(data)-4) {
+				return nil, E.New("invalid auxiliary data length")
+			}
+			size := int(le.Uint32(data[:4]))
+			encoded := data[4 : 4+size]
+			data = data[4+size:]
+			if kind == 1 {
+				value = string(encoded)
+			} else if len(encoded) != 0 {
+				var err error
+				value, err = UnmarshalArchive(encoded)
+				if err != nil {
+					return nil, E.Cause(err, "decode auxiliary argument")
+				}
+			}
+		case 3:
+			if len(data) < 4 {
+				return nil, E.New("short auxiliary integer")
+			}
+			value = int64(int32(le.Uint32(data[:4])))
+			data = data[4:]
+		case 6, 9:
+			if len(data) < 8 {
+				return nil, E.New("short auxiliary number")
+			}
+			if kind == 6 {
+				value = int64(le.Uint64(data[:8]))
+			} else {
+				value = math.Float64frombits(le.Uint64(data[:8]))
+			}
+			data = data[8:]
+		default:
+			return nil, E.New("unsupported auxiliary type ", kind)
+		}
+		args = append(args, value)
+	}
+	return args, nil
 }

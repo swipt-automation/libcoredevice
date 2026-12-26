@@ -54,3 +54,19 @@ func codeOf(value any) int64 {
 	}
 	return 0
 }
+
+type FeatureError struct {
+	Feature string
+	Code    int64
+	Levels  []Level
+}
+
+func (e *FeatureError) Error() string {
+	return e.Feature + ": " + Describe(e.Levels)
+}
+
+func (e *FeatureError) CausedBy(domain string, code int64) bool {
+	return slices.ContainsFunc(e.Levels, func(level Level) bool {
+		return level.Domain == domain && level.Code == code
+	})
+}

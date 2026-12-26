@@ -18,6 +18,11 @@ import (
 // go-ios ca2c56d, ios/rsd.go:119).
 const Port = 58783
 
+var (
+	ErrServiceLimit = E.New("service limit reached")
+	ErrLocked       = E.New("the device is locked")
+)
+
 // idevice sends these MessagingProtocolVersion and RemoteXPCVersionFlags
 // values in its RSD handshake (idevice 3854a5d, idevice/src/xpc/mod.rs:92-102).
 const (
@@ -146,8 +151,19 @@ func Checkin(ctx context.Context, conn net.Conn, label string) error {
 	if reply["Request"] != "StartService" {
 		return E.New("RSDCheckin: unexpected reply ", fmt.Sprint(reply))
 	}
-	if message, failed := reply["Error"]; failed {
+	switch message := reply["Error"]; message {
+	case nil:
+		return nil
+	// lockdownd refuses to start a service while the device is locked if it has not
+	// been unlocked since it started, or not within the last 24 hours of its own
+	// clock, for which an unlock later than the current time does not count (iOS
+	// 27.3 24C5037i, lockdownd UUID 8A5552D1-A2A4-36C6-805A-E81C3B5B8DD9,
+	// 0x10002083c..0x100020998, 0x10000c8f4..0x10000cbfc).
+	case "ServiceLimit":
+		return E.Cause(ErrServiceLimit, "RSDCheckin")
+	case "PasswordProtected":
+		return E.Cause(ErrLocked, "RSDCheckin")
+	default:
 		return E.New("RSDCheckin: service did not start: ", fmt.Sprint(message))
 	}
-	return nil
 }

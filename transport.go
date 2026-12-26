@@ -1,6 +1,7 @@
 package coredevice
 
 import (
+	"cmp"
 	"context"
 	"net"
 	"time"
@@ -28,6 +29,22 @@ type Transport struct {
 	logger     logger.ContextLogger
 }
 
+type TransportOptions struct {
+	ClientName string
+	MTU        int
+	Logger     logger.ContextLogger
+}
+
+func NewTransport(conn net.Conn, options TransportOptions) *Transport {
+	return &Transport{
+		Conn:       conn,
+		mtu:        cmp.Or(options.MTU, tunnel.DefaultMTU),
+		clientName: options.ClientName,
+		identity:   handshakeIdentity(options.ClientName, ""),
+		logger:     options.Logger,
+	}
+}
+
 func (t *Transport) Write(data []byte) (int, error) {
 	var written int
 	for written < len(data) {
@@ -41,61 +58,30 @@ func (t *Transport) Write(data []byte) (int, error) {
 }
 
 func (t *Transport) Close() error {
+	if t.session == nil {
+		return t.Conn.Close()
+	}
 	return E.Errors(t.Conn.Close(), t.session.Close())
 }
 
-func (t *Transport) Relay(ctx context.Context, client net.Conn, serviceUsed func(name string)) error {
-	stop := context.AfterFunc(ctx, func() {
-		t.Close()
-		client.Close()
-	})
-	defer stop()
-	defer t.Close()
-	go func() {
-		_ = t.session.Wait()
-		t.Close()
-	}()
-	return bufio.CopyConn(ctx, &observedConn{relayedConn{client}, tunnel.NewObserver(serviceUsed, t.logger)}, t)
-}
-
 func RelayService(ctx context.Context, client, service net.Conn) error {
-	return bufio.CopyConn(ctx, &serviceClientConn{relayedConn{client}}, service)
+	return bufio.CopyConn(ctx, &serviceClientConn{client}, service)
 }
 
 // os_trace_relay writes to all of its clients from one serial queue, so a
 // client that stops reading holds up the others.
 const stallTimeout = 5 * time.Second
 
-type relayedConn struct {
+type serviceClientConn struct {
 	net.Conn
 }
 
-func (c *relayedConn) Write(data []byte) (int, error) {
+func (c *serviceClientConn) Write(data []byte) (int, error) {
 	err := c.SetWriteDeadline(time.Now().Add(stallTimeout))
 	if err != nil {
 		return 0, err
 	}
 	return c.Conn.Write(data)
-}
-
-type observedConn struct {
-	relayedConn
-	observer *tunnel.Observer
-}
-
-func (c *observedConn) Read(data []byte) (int, error) {
-	n, err := c.relayedConn.Read(data)
-	c.observer.Sent(data[:n])
-	return n, err
-}
-
-func (c *observedConn) Write(data []byte) (int, error) {
-	c.observer.Received(data)
-	return c.relayedConn.Write(data)
-}
-
-type serviceClientConn struct {
-	relayedConn
 }
 
 func (c *serviceClientConn) CloseWrite() error {

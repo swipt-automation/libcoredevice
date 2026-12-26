@@ -2,6 +2,7 @@ package imagemounter
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha512"
 	"encoding/hex"
 	"errors"
@@ -126,6 +127,32 @@ func (i *Image) Verify(variant Variant) error {
 		}
 	}
 	return nil
+}
+
+func Newest(ctx context.Context, directories []string) (string, error) {
+	var newest string
+	var newestVersion [4]uint64
+	var failures []error
+	for _, directory := range directories {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		image, err := LoadImage(directory)
+		if err == nil {
+			var version [4]uint64
+			if version, err = parseBuild(image.Build()); err == nil {
+				if newest == "" || buildOlder(newestVersion, version) {
+					newest, newestVersion = directory, version
+				}
+				continue
+			}
+		}
+		failures = append(failures, E.Cause(err, directory))
+	}
+	if newest == "" {
+		return "", E.Errors(failures...)
+	}
+	return newest, nil
 }
 
 // DDI builds 27A5228h and 27B52 have cryptex versions 27.1.5228.8 and

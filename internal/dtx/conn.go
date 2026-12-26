@@ -2,6 +2,7 @@ package dtx
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"net"
 	"sync"
@@ -13,6 +14,19 @@ const (
 	maxQueuedMessages = 128
 	maxBufferedBytes  = 32 << 20
 )
+
+type Event struct {
+	Selector  string
+	Arguments []any
+	Payload   any
+}
+
+type Handler func(event Event) (reply any, handled bool)
+
+type queuedEvent struct {
+	event Event
+	size  int
+}
 
 type result struct {
 	value any
@@ -30,22 +44,27 @@ type Conn struct {
 	conn        net.Conn
 	done        chan struct{}
 	writes      chan writeRequest
+	events      chan queuedEvent
 	access      sync.Mutex
 	err         error
 	nextID      uint32
 	pending     map[uint32]chan result
 	queuedBytes int
+	eventBytes  int
+	handler     Handler
 	stopContext func() bool
 }
 
-func NewConn(ctx context.Context, conn net.Conn) (*Conn, error) {
+func NewConn(ctx context.Context, conn net.Conn, handler Handler) (*Conn, error) {
 	c := &Conn{
 		ctx:     ctx,
 		conn:    conn,
 		done:    make(chan struct{}),
 		writes:  make(chan writeRequest, maxQueuedMessages),
+		events:  make(chan queuedEvent, maxQueuedMessages),
 		nextID:  1,
 		pending: make(map[uint32]chan result),
+		handler: handler,
 	}
 	c.access.Lock()
 	c.stopContext = context.AfterFunc(ctx, func() { c.fail(ctx.Err()) })
@@ -101,7 +120,7 @@ func (c *Conn) Invoke(ctx context.Context, channel int32, selector string, args 
 				return response.value, response.err
 			default:
 			}
-			return nil, c.closeError()
+			return nil, c.Err()
 		}
 	}
 }
@@ -135,8 +154,27 @@ func (c *Conn) Notify(ctx context.Context, channel int32, selector string, args 
 			return err
 		default:
 		}
-		return c.closeError()
+		return c.Err()
 	}
+}
+
+func (c *Conn) Receive(ctx context.Context) (Event, error) {
+	var item queuedEvent
+	select {
+	case item = <-c.events:
+	case <-ctx.Done():
+		return Event{}, ctx.Err()
+	case <-c.done:
+		select {
+		case item = <-c.events:
+		default:
+			return Event{}, c.Err()
+		}
+	}
+	c.access.Lock()
+	c.eventBytes -= item.size
+	c.access.Unlock()
+	return item.event, nil
 }
 
 func (c *Conn) Close() error {
@@ -144,7 +182,11 @@ func (c *Conn) Close() error {
 	return nil
 }
 
-func (c *Conn) closeError() error {
+func (c *Conn) Done() <-chan struct{} {
+	return c.done
+}
+
+func (c *Conn) Err() error {
 	c.access.Lock()
 	defer c.access.Unlock()
 	return c.err
@@ -210,7 +252,7 @@ func (c *Conn) writeLoop() {
 		case request := <-c.writes:
 			err := request.ctx.Err()
 			if err == nil {
-				err = c.closeError()
+				err = c.Err()
 			}
 			if err == nil {
 				err = writeMessage(c.conn, request.message)
@@ -223,7 +265,7 @@ func (c *Conn) writeLoop() {
 			c.access.Unlock()
 			if err != nil {
 				c.fail(E.Cause(err, "dtx: write"))
-				err = c.closeError()
+				err = c.Err()
 			}
 			request.done <- err
 			if err != nil {
@@ -248,42 +290,79 @@ func (c *Conn) readLoop() {
 }
 
 func (c *Conn) deliver(m message) error {
-	err := c.acknowledge(m)
-	if err != nil || m.conversation == 0 {
-		return err
+	if m.conversation == 0 && c.handler == nil {
+		return c.reply(m, nil)
 	}
-	kind, payload, err := decodeReply(m.body)
+	kind, payload, args, err := decodeMessage(m.body)
 	if err != nil {
 		return err
 	}
-	response := result{value: payload}
-	if kind == messageError {
-		response.err = E.New("dtx: remote error: ", fmt.Sprint(payload))
+	if m.conversation != 0 {
+		if err := c.reply(m, nil); err != nil {
+			return err
+		}
+		if kind != messageOK && kind != messageObject && kind != messageError {
+			return E.New("unexpected reply type ", kind)
+		}
+		response := result{value: payload}
+		if kind == messageError {
+			response.err = E.New("dtx: remote error: ", fmt.Sprint(payload))
+		}
+		c.access.Lock()
+		if pending := c.pending[m.identifier]; pending != nil {
+			delete(c.pending, m.identifier)
+			pending <- response
+		}
+		c.access.Unlock()
+		return nil
+	}
+	selector, _ := payload.(string)
+	event := queuedEvent{Event{Selector: selector, Arguments: args, Payload: payload}, len(m.body)}
+	response, handled := c.handler(event.event)
+	if err := c.reply(m, response); err != nil {
+		return err
+	}
+	if handled {
+		return nil
 	}
 	c.access.Lock()
 	defer c.access.Unlock()
-	if pending := c.pending[m.identifier]; pending != nil {
-		delete(c.pending, m.identifier)
-		pending <- response
+	if c.eventBytes+event.size > maxBufferedBytes {
+		return E.New("event queue limit exceeded")
 	}
-	return nil
+	select {
+	case c.events <- event:
+		c.eventBytes += event.size
+		return nil
+	default:
+		return E.New("event queue limit exceeded")
+	}
 }
 
 // A reply keeps the request identifier and increments its conversation
-// index, and is OK without a payload. A message with an odd conversation index
-// carries its channel code negated, and one received with an even index is
-// negated back, so a reply carries the channel code its request arrived with
-// (pymobiledevice3 1146717, pymobiledevice3/dtx/channel.py:225-232,
-// pymobiledevice3/dtx/_sender.py:63, 157-185, pymobiledevice3/dtx/_reader.py:182-183).
-func (c *Conn) acknowledge(request message) error {
+// index; it is OK without a payload or OBJECT with one. A message with an odd
+// conversation index carries its channel code negated, and one received with
+// an even index is negated back, so a reply carries the channel code its
+// request arrived with (pymobiledevice3 1146717,
+// pymobiledevice3/dtx/channel.py:225-232, pymobiledevice3/dtx/_sender.py:63,
+// 157-185, pymobiledevice3/dtx/_reader.py:182-183).
+func (c *Conn) reply(request message, value any) error {
 	if request.flags&1 == 0 {
 		return nil
 	}
-	_, err := c.enqueue(c.ctx, &message{
-		channel:      request.channel,
-		identifier:   request.identifier,
-		conversation: request.conversation + 1,
-		body:         make([]byte, payloadHeaderSize),
-	}, nil)
+	body := make([]byte, payloadHeaderSize)
+	if value != nil {
+		payload, err := MarshalArchive(value)
+		if err != nil {
+			return err
+		}
+		if payloadHeaderSize+len(payload) > maxMessageSize {
+			return E.New("dtx: reply too large")
+		}
+		body[0] = messageObject
+		binary.LittleEndian.PutUint32(body[8:12], uint32(len(payload)))
+		body = append(body, payload...)
+	}
+	_, err := c.enqueue(c.ctx, &message{channel: request.channel, identifier: request.identifier, conversation: request.conversation + 1, body: body}, nil)
 	return err
 }

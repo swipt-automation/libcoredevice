@@ -101,6 +101,7 @@ func (c *client) exchange(packets ...string) ([]string, error) {
 	for _, packet := range packets {
 		batch = append(batch, frame(packet)...)
 	}
+	_ = c.conn.SetDeadline(time.Now().Add(replyTimeout))
 	written := make(chan error, 1)
 	go func() {
 		_, err := c.conn.Write(batch)
@@ -111,7 +112,7 @@ func (c *client) exchange(packets ...string) ([]string, error) {
 		_ = c.conn.SetDeadline(time.Now().Add(replyTimeout))
 		reply, err := c.receive()
 		if err != nil {
-			return nil, E.Errors(<-written, err)
+			return nil, E.Cause(E.Errors(<-written, err), "debugserver: ", packets[len(replies)])
 		}
 		replies = append(replies, reply)
 	}
@@ -133,4 +134,12 @@ func (c *client) commands(packets ...string) error {
 
 func replyError(packet, reply string) error {
 	return E.New("debugserver: ", packet, ": ", reply)
+}
+
+// The reply to it is the next stop of the process.
+func (c *client) resume(command string) error {
+	_ = c.conn.SetWriteDeadline(time.Now().Add(replyTimeout))
+	_, err := c.conn.Write(frame(command))
+	_ = c.conn.SetDeadline(time.Time{})
+	return err
 }

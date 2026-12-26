@@ -6,24 +6,20 @@ import (
 
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/swipt-automation/libcoredevice"
-	"github.com/swipt-automation/libcoredevice/internal/plistconn"
 )
 
 // pymobiledevice3 reaches this service over RSD through its shim and reads the
 // icon from pngData of the getIconPNGData reply (pymobiledevice3 9537c0a,
 // pymobiledevice3/services/springboard.py:25, 51-61). An unknown or
 // empty bundle ID gets the generic app icon instead of an error (iOS 27.2
-// 24B115).
-const serviceName = "com.apple.springboardservices"
+// 24B115). When lockdownd sends two concurrent connections to the same
+// springboardservicesrelay, it aborts with "Unexpected second connection"
+// (iOS 27.4 24D5036l).
+const serviceName = "com.apple.springboardservices.shim.remote"
 
 func IconPNG(ctx context.Context, device *coredevice.Device, bundleID string) ([]byte, error) {
-	conn, err := device.DialLockdownService(ctx, serviceName)
-	if err != nil {
-		return nil, E.Cause(err, "springboard: read the icon of ", bundleID)
-	}
-	defer conn.Close()
 	var reply map[string]any
-	err = plistconn.New(conn).Request(ctx, map[string]any{"command": "getIconPNGData", "bundleId": bundleID}, &reply)
+	err := device.Query(ctx, serviceName, map[string]any{"command": "getIconPNGData", "bundleId": bundleID}, &reply)
 	if err != nil {
 		return nil, E.Cause(err, "springboard: read the icon of ", bundleID)
 	}
@@ -41,13 +37,8 @@ func IconPNG(ctx context.Context, device *coredevice.Device, bundleID string) ([
 // of the device. The apps in a folder or a widget stack are nested in its entry,
 // and an app that is only in the App Library has none (iOS 27.4).
 func HomeScreenNames(ctx context.Context, device *coredevice.Device) (map[string]string, error) {
-	conn, err := device.DialLockdownService(ctx, serviceName)
-	if err != nil {
-		return nil, E.Cause(err, "springboard: read the Home Screen")
-	}
-	defer conn.Close()
 	var pages any
-	err = plistconn.New(conn).Request(ctx, map[string]any{"command": "getIconState", "formatVersion": "2"}, &pages)
+	err := device.Query(ctx, serviceName, map[string]any{"command": "getIconState", "formatVersion": "2"}, &pages)
 	if err != nil {
 		return nil, E.Cause(err, "springboard: read the Home Screen")
 	}

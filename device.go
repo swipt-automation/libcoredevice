@@ -2,6 +2,7 @@ package coredevice
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -11,34 +12,48 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
+	"github.com/swipt-automation/libcoredevice/internal/plistconn"
 	"github.com/swipt-automation/libcoredevice/internal/rsd"
 	"github.com/swipt-automation/libcoredevice/internal/tunnel"
 	"github.com/swipt-automation/libcoredevice/internal/xpc"
+	"github.com/swipt-automation/libcoredevice/proxy"
 
 	"github.com/google/uuid"
 )
 
-var ErrServiceNotFound = E.New("the device does not offer the service")
+var (
+	ErrLocked          = rsd.ErrLocked
+	ErrServiceLimit    = rsd.ErrServiceLimit
+	ErrNoReply         = E.New("the service closed the connection without a reply")
+	ErrServiceNotFound = E.New("the device does not offer the service")
+)
 
 type DeviceInfo struct {
 	UDID         string
 	ProductType  string
 	OSVersion    string
 	BuildVersion string
+	DeviceClass  string
 	ECID         uint64
+	Properties   map[string]any
 }
 
 type Device struct {
-	tunnel     *tunnel.Tunnel
-	session    controlSession
-	clientName string
-	rsdConn    *xpc.Conn
-	services   map[string]uint16
-	info       DeviceInfo
-	logger     logger.ContextLogger
-	done       chan struct{}
-	closeOnce  sync.Once
-	err        error
+	tunnel        *tunnel.Tunnel
+	proxy         *proxy.Client
+	remoteAddress netip.Addr
+	localAddress  netip.Addr
+	state         sync.Map
+	session       controlSession
+	clientName    string
+	rsdConn       *xpc.Conn
+	services      map[string]uint16
+	queried       sync.Map
+	info          DeviceInfo
+	logger        logger.ContextLogger
+	done          chan struct{}
+	closeOnce     sync.Once
+	err           error
 }
 
 type controlSession interface {
@@ -86,26 +101,34 @@ func (d *Device) handshake(ctx context.Context, identity uuid.UUID) error {
 	}
 	d.services = peer.Services
 	properties := peer.Properties
+	d.setProperties(properties)
+	d.logger.Debug("connected to device ", d.info.UDID, ": ", d.info.ProductType, " ", d.info.OSVersion,
+		", protocol version ", peer.MessagingProtocolVersion, ", ", len(d.services), " services")
+	return nil
+}
+
+func (d *Device) setProperties(properties map[string]any) {
+	d.info = DeviceInfo{Properties: properties}
 	d.info.UDID, _ = properties["UniqueDeviceID"].(string)
 	d.info.ProductType, _ = properties["ProductType"].(string)
 	d.info.OSVersion, _ = properties["OSVersion"].(string)
 	d.info.BuildVersion, _ = properties["BuildVersion"].(string)
+	d.info.DeviceClass, _ = properties["DeviceClass"].(string)
 	switch ecid := properties["UniqueChipID"].(type) {
 	case uint64:
 		d.info.ECID = ecid
 	case int64:
 		d.info.ECID = uint64(ecid)
 	}
-	d.logger.Debug("connected to device ", d.info.UDID, ": ", d.info.ProductType, " ", d.info.OSVersion,
-		", protocol version ", peer.MessagingProtocolVersion, ", ", len(d.services), " services")
-	return nil
 }
 
 func (d *Device) watch() {
-	go func() {
-		err := d.session.Wait()
-		d.fail(E.Cause(err, "device control connection closed"))
-	}()
+	if d.session != nil {
+		go func() {
+			err := d.session.Wait()
+			d.fail(E.Cause(err, "device control connection closed"))
+		}()
+	}
 	go func() {
 		for {
 			message, err := d.rsdConn.ReceiveMessage(context.Background())
@@ -143,12 +166,32 @@ func (d *Device) fail(err error) {
 		if d.rsdConn != nil {
 			d.rsdConn.Close()
 		}
-		d.session.Close()
-		d.tunnel.Close()
+		if d.proxy != nil {
+			d.proxy.Close()
+		} else {
+			d.tunnel.Close()
+		}
 	})
 }
 
+func (d *Device) Address() netip.Addr {
+	if d.proxy != nil {
+		return d.remoteAddress
+	}
+	return d.tunnel.Parameters().ServerAddress
+}
+
+func (d *Device) LocalAddress() netip.Addr {
+	if d.proxy != nil {
+		return d.localAddress
+	}
+	return d.tunnel.Parameters().ClientAddress
+}
+
 func (d *Device) TransportAddr() (local netip.AddrPort, remote netip.AddrPort) {
+	if d.proxy != nil {
+		return
+	}
 	return M.AddrPortFromNet(d.tunnel.LocalAddr()), M.AddrPortFromNet(d.tunnel.RemoteAddr())
 }
 
@@ -170,6 +213,9 @@ func (d *Device) DialService(ctx context.Context, name string) (net.Conn, error)
 	if !found {
 		return nil, E.Extend(ErrServiceNotFound, name)
 	}
+	if d.proxy != nil {
+		return d.proxy.Open(ctx, "service", name, nil)
+	}
 	conn, err := d.tunnel.DialTCP(ctx, port)
 	if err != nil {
 		return nil, E.Cause(err, "connect to ", name)
@@ -177,11 +223,73 @@ func (d *Device) DialService(ctx context.Context, name string) (net.Conn, error)
 	return conn, nil
 }
 
+func (d *Device) DialShim(ctx context.Context, name string) (*plistconn.Conn, error) {
+	conn, err := d.dialShim(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	return plistconn.New(conn), nil
+}
+
+type queriedService struct {
+	access chan struct{}
+	conn   *plistconn.Conn
+}
+
+func (d *Device) Query(ctx context.Context, name string, message map[string]any, reply any) error {
+	if d.proxy != nil {
+		return d.proxyQuery(ctx, name, message, reply)
+	}
+	loaded, _ := d.queried.LoadOrStore(name, &queriedService{access: make(chan struct{}, 1)})
+	service := loaded.(*queriedService)
+	select {
+	case service.access <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-service.access }()
+	for {
+		reused := service.conn != nil
+		if !reused {
+			conn, err := d.DialShim(ctx, name)
+			if err != nil {
+				return err
+			}
+			service.conn = conn
+		}
+		err := service.conn.Request(ctx, message, reply)
+		if err == nil {
+			return nil
+		}
+		service.conn.Close()
+		service.conn = nil
+		if ctx.Err() != nil || d.Closed() {
+			return err
+		}
+		if !reused {
+			if errors.Is(err, io.EOF) {
+				return ErrNoReply
+			}
+			return err
+		}
+	}
+}
+
 // pymobiledevice3 reaches a lockdown service in a tunnel through NAME.shim.remote
 // (pymobiledevice3 9537c0a, pymobiledevice3/services/installation_proxy.py:78,
 // pymobiledevice3/services/afc.py:336).
 func (d *Device) DialLockdownService(ctx context.Context, name string) (net.Conn, error) {
-	conn, err := d.DialService(ctx, name+".shim.remote")
+	if d.proxy != nil {
+		switch name {
+		case "com.apple.mobile.installation_proxy":
+			return d.proxy.Open(ctx, "installationProxy", nil, nil)
+		}
+	}
+	return d.dialShim(ctx, name+".shim.remote")
+}
+
+func (d *Device) dialShim(ctx context.Context, name string) (net.Conn, error) {
+	conn, err := d.DialService(ctx, name)
 	if err != nil {
 		return nil, err
 	}
@@ -191,6 +299,20 @@ func (d *Device) DialLockdownService(ctx context.Context, name string) (net.Conn
 		return nil, E.Cause(err, "connect to ", name)
 	}
 	return conn, nil
+}
+
+func (d *Device) Logger() logger.ContextLogger { return d.logger }
+
+type ServiceState[T any] struct {
+	New func() T
+}
+
+func (s *ServiceState[T]) For(device *Device) T {
+	if value, loaded := device.state.Load(s); loaded {
+		return value.(T)
+	}
+	actual, _ := device.state.LoadOrStore(s, s.New())
+	return actual.(T)
 }
 
 func (d *Device) Close() error {
@@ -203,6 +325,9 @@ func (d *Device) Done() <-chan struct{} {
 }
 
 func (d *Device) Closed() bool {
+	if d.proxy != nil {
+		return d.Err() != nil
+	}
 	select {
 	case <-d.done:
 		return true
