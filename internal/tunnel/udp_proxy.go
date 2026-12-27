@@ -61,8 +61,16 @@ func ReceiveUDP(c *UDPConn, finish func(io.Reader) error) (err error) {
 	}
 }
 
+func sameAddr(a, b netip.Addr) bool {
+	a, b = a.Unmap(), b.Unmap()
+	if a == b {
+		return true
+	}
+	return (a.Zone() == "" || b.Zone() == "") && a.WithZone("") == b.WithZone("")
+}
+
 func (c *UDPConn) sendPacket(payload []byte, address netip.AddrPort) (int, error) {
-	if address.Addr().Unmap() != c.peer || address.Port() == 0 {
+	if !sameAddr(address.Addr(), c.peer) || address.Port() == 0 {
 		return 0, E.New("invalid device UDP endpoint: ", address)
 	}
 	if len(payload) > math.MaxUint16-udpHeaderLength {
@@ -170,7 +178,7 @@ func (c *UDPConn) writePackets(ctx context.Context, conn net.Conn, peer netip.Ad
 			return err
 		}
 		for _, packet := range packets[:n] {
-			if packet.Source.Addr().Unmap() == peer {
+			if sameAddr(packet.Source.Addr(), peer) {
 				data = binary.BigEndian.AppendUint16(data, uint16(packet.Buffer.Len()))
 				data = binary.BigEndian.AppendUint16(data, packet.Source.Port())
 				data = binary.BigEndian.AppendUint64(data, uint64(packet.Arrived.UnixNano()))

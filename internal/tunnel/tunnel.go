@@ -15,6 +15,7 @@ import (
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
+	M "github.com/sagernet/sing/common/metadata"
 )
 
 // idevice sends CDTunnel JSON after this magic and a big-endian uint16
@@ -107,6 +108,11 @@ const (
 )
 
 type Tunnel struct {
+	direct        bool
+	closer        io.Closer
+	addrAccess    sync.Mutex
+	localAddr     netip.AddrPort
+	remoteAddr    netip.AddrPort
 	conn          net.Conn
 	reader        *bufio.Reader
 	parameters    *Parameters
@@ -123,6 +129,24 @@ type Tunnel struct {
 	done        chan struct{}
 	closeOnce   sync.Once
 	err         error
+}
+
+func OpenDirect(address netip.Addr, rsdPort uint16, closer io.Closer, logger logger.ContextLogger) *Tunnel {
+	return &Tunnel{
+		direct:     true,
+		closer:     closer,
+		localAddr:  netip.AddrPortFrom(address, 0),
+		remoteAddr: netip.AddrPortFrom(address, rsdPort),
+		parameters: &Parameters{
+			ClientAddress: address,
+			ServerAddress: address,
+			ServerRSDPort: rsdPort,
+			MTU:           DefaultMTU,
+		},
+		logger:   logger,
+		udpConns: make(map[uint16]*UDPConn),
+		done:     make(chan struct{}),
+	}
 }
 
 func Open(ctx context.Context, conn net.Conn, mtu int, logger logger.ContextLogger) (*Tunnel, error) {
@@ -183,12 +207,34 @@ func (t *Tunnel) Parameters() *Parameters {
 	return t.parameters
 }
 
-func (t *Tunnel) LocalAddr() net.Addr {
-	return t.conn.LocalAddr()
+func (t *Tunnel) LocalAddr() netip.AddrPort {
+	if t.direct {
+		t.addrAccess.Lock()
+		defer t.addrAccess.Unlock()
+		return t.localAddr
+	}
+	return addrPortFromNet(t.conn.LocalAddr())
 }
 
-func (t *Tunnel) RemoteAddr() net.Addr {
-	return t.conn.RemoteAddr()
+func (t *Tunnel) RemoteAddr() netip.AddrPort {
+	if t.direct {
+		return t.remoteAddr
+	}
+	return addrPortFromNet(t.conn.RemoteAddr())
+}
+
+func addrPortFromNet(addr net.Addr) netip.AddrPort {
+	switch addr := addr.(type) {
+	case *net.TCPAddr:
+		if addr != nil {
+			return addr.AddrPort()
+		}
+	case *net.UDPAddr:
+		if addr != nil {
+			return addr.AddrPort()
+		}
+	}
+	return M.AddrPortFromNet(addr)
 }
 
 // sing-tun waits for its outbound callback; a full data queue returns
@@ -295,13 +341,37 @@ func (t *Tunnel) fail(err error) {
 		t.err = err
 		close(t.done)
 		t.closeUDP(err)
-		t.conn.Close()
-		t.stack.Close()
-		t.device.Close()
+		if t.conn != nil {
+			t.conn.Close()
+		}
+		if t.stack != nil {
+			t.stack.Close()
+		}
+		if t.device != nil {
+			t.device.Close()
+		}
+		if t.closer != nil {
+			_ = t.closer.Close()
+		}
 	})
 }
 
 func (t *Tunnel) DialTCP(ctx context.Context, port uint16) (net.Conn, error) {
+	if t.direct {
+		var dialer net.Dialer
+		conn, err := dialer.DialContext(ctx, "tcp", netip.AddrPortFrom(t.parameters.ServerAddress, port).String())
+		if err != nil {
+			return nil, err
+		}
+		if port == t.parameters.ServerRSDPort {
+			t.addrAccess.Lock()
+			if t.localAddr.Port() == 0 {
+				t.localAddr = addrPortFromNet(conn.LocalAddr())
+			}
+			t.addrAccess.Unlock()
+		}
+		return conn, nil
+	}
 	conn, err := t.stack.DialTCP(ctx, t.parameters.ClientAddress, netip.AddrPortFrom(t.parameters.ServerAddress, port))
 	if err != nil {
 		return nil, err

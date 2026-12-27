@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"math"
 	"net"
 	"net/netip"
 	"sync"
@@ -31,6 +32,7 @@ const udpQueueSize = 8 << 20
 type UDPConn struct {
 	tunnel     *Tunnel
 	conn       *tun.GoUDPConn
+	netConn    *net.UDPConn
 	remote     net.Conn
 	sendAccess sync.Mutex
 	peer       netip.Addr
@@ -42,6 +44,32 @@ type UDPConn struct {
 }
 
 func (t *Tunnel) ListenUDP(port uint16, options N.ReadWaitOptions) (*UDPConn, error) {
+	if t.direct {
+		conn, err := net.ListenUDP("udp6", net.UDPAddrFromAddrPort(netip.AddrPortFrom(t.parameters.ClientAddress, port)))
+		if err != nil {
+			return nil, err
+		}
+		c := &UDPConn{
+			tunnel:  t,
+			netConn: conn,
+			peer:    t.parameters.ServerAddress.Unmap(),
+			port:    uint16(conn.LocalAddr().(*net.UDPAddr).Port),
+			options: options,
+			queue:   newDatagramQueue(),
+		}
+		t.udpAccess.Lock()
+		select {
+		case <-t.done:
+			t.udpAccess.Unlock()
+			_ = conn.Close()
+			return nil, E.Cause(t.err, "tunnel closed")
+		default:
+		}
+		t.udpConns[c.port] = c
+		t.udpAccess.Unlock()
+		go c.receiveFromNet()
+		return c, nil
+	}
 	conn, err := t.stack.ListenUDP(netip.AddrPortFrom(t.parameters.ClientAddress, port))
 	if err != nil {
 		return nil, err
@@ -67,6 +95,20 @@ func (t *Tunnel) ListenUDP(port uint16, options N.ReadWaitOptions) (*UDPConn, er
 	t.udpAccess.Unlock()
 	go c.receiveFromStack()
 	return c, nil
+}
+
+func (c *UDPConn) receiveFromNet() {
+	var scratch [math.MaxUint16]byte
+	for {
+		n, source, err := c.netConn.ReadFromUDPAddrPort(scratch[:])
+		if err != nil {
+			return
+		}
+		buffer := c.options.NewBufferSize(n)
+		copy(buffer.Extend(n), scratch[:n])
+		c.options.PostReturn(buffer)
+		c.queue.push(Datagram{Buffer: buffer, Source: netip.AddrPortFrom(source.Addr().Unmap(), source.Port()), Arrived: time.Now()})
+	}
 }
 
 func (c *UDPConn) receiveFromStack() {
@@ -111,6 +153,12 @@ func (c *UDPConn) WriteTo(buffer []byte, address netip.AddrPort) (int, error) {
 	if c.remote != nil {
 		return c.sendPacket(buffer, address)
 	}
+	if c.netConn != nil {
+		if address.Addr().IsLinkLocalUnicast() && address.Addr().Zone() == "" && c.peer.Zone() != "" {
+			address = netip.AddrPortFrom(address.Addr().WithZone(c.peer.Zone()), address.Port())
+		}
+		return c.netConn.WriteToUDPAddrPort(buffer, address)
+	}
 	return c.conn.WriteToUDPAddrPort(buffer, address)
 }
 
@@ -129,7 +177,11 @@ func (c *UDPConn) Close() error {
 		t.udpAccess.Lock()
 		delete(t.udpConns, c.port)
 		t.udpAccess.Unlock()
-		c.closeErr = c.conn.Close()
+		if c.netConn != nil {
+			c.closeErr = c.netConn.Close()
+		} else {
+			c.closeErr = c.conn.Close()
+		}
 		if dropped := c.queue.droppedCount(); dropped > 0 {
 			t.logger.Debug("dropped ", dropped, " datagrams to port ", c.port, " that found the queue full")
 		}
@@ -167,6 +219,9 @@ func (t *Tunnel) closeUDP(err error) {
 	defer t.udpAccess.Unlock()
 	for _, c := range t.udpConns {
 		c.queue.close(E.Cause(err, "tunnel closed"))
+		if c.netConn != nil {
+			_ = c.netConn.Close()
+		}
 	}
 }
 

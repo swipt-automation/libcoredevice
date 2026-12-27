@@ -159,7 +159,7 @@ func (s *Stream) ReadPackets(ctx context.Context, packets []Packet) (int, error)
 		}
 		count := 0
 		for _, datagram := range s.datagrams[:n] {
-			if datagram.Source.Addr() != s.deviceIP {
+			if datagram.Source.Addr().WithZone("") != s.deviceIP.WithZone("") {
 				datagram.Buffer.Release()
 				continue
 			}

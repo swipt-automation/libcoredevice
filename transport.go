@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"net"
+	"net/netip"
 	"time"
 
 	"github.com/sagernet/sing/common/bufio"
@@ -20,8 +21,14 @@ import (
 // USB).
 const maxRecord = 8192
 
+type directTransport struct {
+	address netip.Addr
+	rsdPort uint16
+}
+
 type Transport struct {
 	net.Conn
+	direct     *directTransport
 	session    controlSession
 	mtu        int
 	clientName string
@@ -58,10 +65,14 @@ func (t *Transport) Write(data []byte) (int, error) {
 }
 
 func (t *Transport) Close() error {
-	if t.session == nil {
-		return t.Conn.Close()
+	var connErr, sessionErr error
+	if t.Conn != nil {
+		connErr = t.Conn.Close()
 	}
-	return E.Errors(t.Conn.Close(), t.session.Close())
+	if t.session != nil {
+		sessionErr = t.session.Close()
+	}
+	return E.Errors(connErr, sessionErr)
 }
 
 func RelayService(ctx context.Context, client, service net.Conn) error {

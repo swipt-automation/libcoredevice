@@ -11,7 +11,6 @@ import (
 
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
-	M "github.com/sagernet/sing/common/metadata"
 	"github.com/swipt-automation/libcoredevice/internal/plistconn"
 	"github.com/swipt-automation/libcoredevice/internal/rsd"
 	"github.com/swipt-automation/libcoredevice/internal/tunnel"
@@ -62,9 +61,17 @@ type controlSession interface {
 }
 
 func Connect(ctx context.Context, transport *Transport) (*Device, error) {
-	tun, err := tunnel.Open(ctx, transport, transport.mtu, transport.logger)
-	if err != nil {
-		return nil, err
+	var (
+		tun *tunnel.Tunnel
+		err error
+	)
+	if transport.direct != nil {
+		tun = tunnel.OpenDirect(transport.direct.address, transport.direct.rsdPort, transport.session, transport.logger)
+	} else {
+		tun, err = tunnel.Open(ctx, transport, transport.mtu, transport.logger)
+		if err != nil {
+			return nil, err
+		}
 	}
 	d := &Device{
 		tunnel:     tun,
@@ -192,7 +199,7 @@ func (d *Device) TransportAddr() (local netip.AddrPort, remote netip.AddrPort) {
 	if d.proxy != nil {
 		return
 	}
-	return M.AddrPortFromNet(d.tunnel.LocalAddr()), M.AddrPortFromNet(d.tunnel.RemoteAddr())
+	return d.tunnel.LocalAddr(), d.tunnel.RemoteAddr()
 }
 
 func (d *Device) ClientName() string {

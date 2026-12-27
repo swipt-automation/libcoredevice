@@ -24,6 +24,11 @@ const coreDeviceProxy = "com.apple.internal.devicecompute.CoreDeviceProxy"
 var ErrLoopbackAddress = E.New("remote pairing through a loopback address leaves the device's remotepairingd " +
 	"unable to set up tunnels until Developer Mode is turned off and on again")
 
+type RemotedOptions struct {
+	ClientName string
+	Logger     logger.ContextLogger
+}
+
 type RemotePairingOptions struct {
 	ClientName string
 	Address    netip.AddrPort
