@@ -4,13 +4,15 @@ import (
 	"context"
 	"fmt"
 	"strconv"
-	"strings"
 
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/swipt-automation/libcoredevice"
 )
 
-const pageSize = 16 << 10
+const (
+	pageSize         = 16 << 10
+	prepareBatchSize = 512
+)
 
 type MemoryRange struct {
 	Start uint64
@@ -31,9 +33,9 @@ func EnableJIT(ctx context.Context, device *coredevice.Device, pid uint64, memor
 		return err
 	}
 	stop := context.AfterFunc(ctx, func() { c.conn.Close() })
-	_, err = c.attach(pid)
+	_, err = c.attach(ctx, pid)
 	if err == nil {
-		err = c.prepare(memory)
+		err = c.prepare(ctx, memory)
 	}
 	stop()
 	detachErr := c.detach(device, pid)
@@ -43,29 +45,51 @@ func EnableJIT(ctx context.Context, device *coredevice.Device, pid uint64, memor
 	return detachErr
 }
 
-func (c *client) attach(pid uint64) (string, error) {
+func (c *client) attach(ctx context.Context, pid uint64) (string, error) {
 	packet := "vAttach;" + strconv.FormatUint(pid, 16)
-	replies, err := c.exchange(packet)
+	replies, err := c.exchange(ctx, packet)
 	if err != nil {
 		return "", err
 	}
-	if !strings.HasPrefix(replies[0], "T") && !strings.HasPrefix(replies[0], "S") {
+	if !isStopReply(replies[0]) {
 		return "", replyError(packet, replies[0])
 	}
 	return replies[0], nil
 }
 
-func (c *client) prepare(memory []MemoryRange) error {
+func (c *client) prepare(ctx context.Context, memory []MemoryRange) error {
 	var reads []string
 	for _, it := range memory {
-		for page := it.Start &^ (pageSize - 1); page < it.End; page += pageSize {
-			reads = append(reads, fmt.Sprintf("m%x,1", page))
+		if it.Start >= it.End {
+			continue
+		}
+		if err := c.prepareRange(ctx, it.Start&^(pageSize-1), (it.End-1)&^(pageSize-1), &reads); err != nil {
+			return err
 		}
 	}
+	return c.prepareBatch(ctx, reads)
+}
+
+func (c *client) prepareRange(ctx context.Context, firstPage, lastPage uint64, reads *[]string) error {
+	for page := firstPage; ; page += pageSize {
+		*reads = append(*reads, fmt.Sprintf("m%x,1", page))
+		if len(*reads) == prepareBatchSize {
+			if err := c.prepareBatch(ctx, *reads); err != nil {
+				return err
+			}
+			*reads = (*reads)[:0]
+		}
+		if page == lastPage {
+			return nil
+		}
+	}
+}
+
+func (c *client) prepareBatch(ctx context.Context, reads []string) error {
 	if len(reads) == 0 {
 		return nil
 	}
-	replies, err := c.exchange(reads...)
+	replies, err := c.exchange(ctx, reads...)
 	if err != nil {
 		return err
 	}
@@ -75,5 +99,5 @@ func (c *client) prepare(memory []MemoryRange) error {
 		}
 		reads[i] = "M" + reads[i][1:] + ":" + content
 	}
-	return c.commands(reads...)
+	return c.commands(ctx, reads...)
 }

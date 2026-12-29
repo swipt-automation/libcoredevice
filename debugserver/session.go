@@ -80,13 +80,13 @@ func startJIT(ctx context.Context, device *coredevice.Device, pid uint64) (*clie
 	stop := context.AfterFunc(ctx, func() { c.conn.Close() })
 	// A stop reply only describes the other threads after QListThreadsInStopReply. The process receives its own signals
 	// for the ignored exceptions, which debugserver cannot pass on.
-	err = c.commands(
+	err = c.commands(ctx,
 		"QThreadSuffixSupported",
 		"QListThreadsInStopReply",
 		"QSetIgnoredExceptions:EXC_BAD_ACCESS|EXC_BAD_INSTRUCTION|EXC_ARITHMETIC")
 	var stopped string
 	if err == nil {
-		stopped, err = c.attach(pid)
+		stopped, err = c.attach(ctx, pid)
 	}
 	if err == nil {
 		err = c.proceed(stopped)
@@ -119,7 +119,7 @@ func (c *client) runJIT(owner context.Context, device *coredevice.Device, pid ui
 }
 
 func (c *client) detach(device *coredevice.Device, pid uint64) error {
-	err := c.commands("D")
+	err := c.commands(context.Background(), "D")
 	c.conn.Close()
 	// To detach, debugserver clears the SIGSTOP of the process with PT_THUPDATE and the signal -1, which XNU refuses, so the
 	// process can stop after the detach (LLVM e57516a, lldb/tools/debugserver/source/MacOSX/MachProcess.mm:1955-1987;
@@ -225,7 +225,7 @@ func (c *client) proceed(packet string) error {
 				} else {
 					detaching = true
 				}
-			case c.prepare(memory) != nil:
+			case c.prepare(context.Background(), memory) != nil:
 				status = 1
 			}
 			err = c.answer(packet, thread, status)
@@ -246,7 +246,7 @@ func (c *client) answer(packet, thread string, status uint64) error {
 	if err != nil {
 		return err
 	}
-	return c.commands(
+	return c.commands(context.Background(),
 		registerWrite(registerX0, status, thread),
 		registerWrite(registerPC, pc+4, thread))
 }

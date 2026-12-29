@@ -5,12 +5,16 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math/bits"
 	"net"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/swipt-automation/libcoredevice"
+	"github.com/swipt-automation/libcoredevice/apps"
 )
 
 // pymobiledevice3 reaches debugserver through this service without an RSD
@@ -34,12 +38,12 @@ func dial(ctx context.Context, device *coredevice.Device) (*client, error) {
 	}
 	c := &client{conn: conn, reader: bufio.NewReader(conn)}
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
-	err = c.commands("QStartNoAckMode")
+	err = c.commands(ctx, "QStartNoAckMode")
 	if err == nil {
 		_, err = conn.Write([]byte{'+'})
 	}
 	if err == nil {
-		err = c.commands("QSetDetachOnError:1")
+		err = c.commands(ctx, "QSetDetachOnError:1")
 	}
 	if !stop() && err == nil {
 		err = ctx.Err()
@@ -48,6 +52,7 @@ func dial(ctx context.Context, device *coredevice.Device) (*client, error) {
 		conn.Close()
 		return nil, E.Errors(ctx.Err(), err)
 	}
+	_ = conn.SetDeadline(time.Time{})
 	return c, nil
 }
 
@@ -96,12 +101,38 @@ func decode(raw []byte) string {
 	return out.String()
 }
 
-func (c *client) exchange(packets ...string) ([]string, error) {
+func (c *client) exchange(ctx context.Context, packets ...string) ([]string, error) {
+	if len(packets) == 0 {
+		return nil, nil
+	}
+	if err := context.Cause(ctx); err != nil {
+		return nil, err
+	}
 	var batch []byte
 	for _, packet := range packets {
 		batch = append(batch, frame(packet)...)
 	}
+	if ctx.Done() != nil {
+		interrupted := make(chan struct{})
+		stop := context.AfterFunc(ctx, func() {
+			_ = c.conn.SetDeadline(time.Now())
+			close(interrupted)
+		})
+		defer func() {
+			if !stop() {
+				<-interrupted
+			}
+			_ = c.conn.SetDeadline(time.Time{})
+		}()
+	} else {
+		defer func() {
+			_ = c.conn.SetDeadline(time.Time{})
+		}()
+	}
 	_ = c.conn.SetDeadline(time.Now().Add(replyTimeout))
+	if err := context.Cause(ctx); err != nil {
+		return nil, err
+	}
 	written := make(chan error, 1)
 	go func() {
 		_, err := c.conn.Write(batch)
@@ -110,17 +141,33 @@ func (c *client) exchange(packets ...string) ([]string, error) {
 	replies := make([]string, 0, len(packets))
 	for range packets {
 		_ = c.conn.SetDeadline(time.Now().Add(replyTimeout))
+		if err := context.Cause(ctx); err != nil {
+			_ = c.conn.SetDeadline(time.Now())
+			<-written
+			return nil, err
+		}
 		reply, err := c.receive()
 		if err != nil {
-			return nil, E.Cause(E.Errors(<-written, err), "debugserver: ", packets[len(replies)])
+			_ = c.conn.SetDeadline(time.Now())
+			writeErr := <-written
+			if cause := context.Cause(ctx); cause != nil {
+				return nil, cause
+			}
+			return nil, E.Cause(E.Errors(writeErr, err), "debugserver: ", packets[len(replies)])
 		}
 		replies = append(replies, reply)
 	}
-	return replies, <-written
+	if err := <-written; err != nil {
+		if cause := context.Cause(ctx); cause != nil {
+			return nil, cause
+		}
+		return nil, E.Cause(err, "debugserver: ", packets[0])
+	}
+	return replies, nil
 }
 
-func (c *client) commands(packets ...string) error {
-	replies, err := c.exchange(packets...)
+func (c *client) commands(ctx context.Context, packets ...string) error {
+	replies, err := c.exchange(ctx, packets...)
 	if err != nil {
 		return err
 	}
@@ -142,4 +189,267 @@ func (c *client) resume(command string) error {
 	_, err := c.conn.Write(frame(command))
 	_ = c.conn.SetDeadline(time.Time{})
 	return err
+}
+
+type Session struct {
+	client  *client
+	device  *coredevice.Device
+	pid     uint64
+	release func()
+	ctx     context.Context
+	cancel  context.CancelFunc
+
+	ioMu     sync.Mutex
+	attached bool
+	running  bool
+	exited   bool
+	closed   bool
+}
+
+func Open(ctx context.Context, device *coredevice.Device, pid uint64) (*Session, error) {
+	if err := context.Cause(ctx); err != nil {
+		return nil, err
+	}
+	release, err := debuggers.For(device).beginAttach(pid)
+	if err != nil {
+		return nil, err
+	}
+	c, err := dial(ctx, device)
+	if err != nil {
+		release()
+		return nil, err
+	}
+	sessionCtx, cancel := context.WithCancel(context.Background())
+	return &Session{
+		client:  c,
+		device:  device,
+		pid:     pid,
+		release: release,
+		ctx:     sessionCtx,
+		cancel:  cancel,
+	}, nil
+}
+
+func (s *Session) SendCommand(ctx context.Context, command string, onResume func()) (string, error) {
+	s.ioMu.Lock()
+	defer s.ioMu.Unlock()
+	if s.closed {
+		return "", net.ErrClosed
+	}
+	if s.running {
+		return "", E.New("debugserver: target is running")
+	}
+	opCtx, opCancel := context.WithCancelCause(ctx)
+	defer opCancel(nil)
+	stopSession := context.AfterFunc(s.ctx, func() { opCancel(net.ErrClosed) })
+	defer stopSession()
+
+	if isResumeCommand(command) {
+		return s.sendResume(opCtx, command, onResume)
+	}
+	replies, err := s.client.exchange(opCtx, command)
+	if err != nil {
+		return "", err
+	}
+	reply := replies[0]
+	switch {
+	case strings.HasPrefix(command, "vAttach;"):
+		if isStopReply(reply) {
+			s.attached = true
+			s.exited = false
+			s.running = false
+		} else if isExitReply(reply) {
+			s.exited = true
+			s.attached = false
+		}
+	case command == "?":
+		if isExitReply(reply) {
+			s.exited = true
+			s.attached = false
+		}
+	case (command == "D" || strings.HasPrefix(command, "D;")) && reply == "OK":
+		s.attached = false
+		s.running = false
+		if err := s.signalDetach(); err != nil {
+			return "", err
+		}
+	}
+	return reply, nil
+}
+
+func (s *Session) sendResume(ctx context.Context, command string, onResume func()) (string, error) {
+	if err := context.Cause(ctx); err != nil {
+		return "", err
+	}
+	writeInterrupted := make(chan struct{})
+	stopWrite := context.AfterFunc(ctx, func() {
+		_ = s.client.conn.SetWriteDeadline(time.Now())
+		close(writeInterrupted)
+	})
+	_ = s.client.conn.SetWriteDeadline(time.Now().Add(replyTimeout))
+	var writeErr error
+	if cause := context.Cause(ctx); cause != nil {
+		writeErr = cause
+	} else {
+		_, writeErr = s.client.conn.Write(frame(command))
+	}
+	if !stopWrite() {
+		<-writeInterrupted
+	}
+	_ = s.client.conn.SetWriteDeadline(time.Time{})
+	if writeErr != nil {
+		if cause := context.Cause(ctx); cause != nil {
+			return "", cause
+		}
+		return "", E.Cause(writeErr, "debugserver: ", command)
+	}
+
+	s.running = true
+	if onResume != nil {
+		onResume()
+	}
+
+	if err := context.Cause(ctx); err != nil {
+		return "", err
+	}
+	readInterrupted := make(chan struct{})
+	stopRead := context.AfterFunc(ctx, func() {
+		_ = s.client.conn.SetReadDeadline(time.Now())
+		close(readInterrupted)
+	})
+	_ = s.client.conn.SetReadDeadline(time.Time{})
+	var (
+		reply string
+		err   error
+	)
+	if cause := context.Cause(ctx); cause != nil {
+		err = cause
+	} else {
+		reply, err = s.client.receive()
+	}
+	if !stopRead() {
+		<-readInterrupted
+	}
+	_ = s.client.conn.SetReadDeadline(time.Time{})
+	if err != nil {
+		if cause := context.Cause(ctx); cause != nil {
+			return "", cause
+		}
+		return "", E.Cause(err, "debugserver: ", command)
+	}
+	s.running = false
+	if isExitReply(reply) {
+		s.exited = true
+		s.attached = false
+	}
+	return reply, nil
+}
+
+func (s *Session) PrepareMemoryRegion(ctx context.Context, start, length uint64) error {
+	s.ioMu.Lock()
+	defer s.ioMu.Unlock()
+	if s.closed {
+		return net.ErrClosed
+	}
+	if s.running {
+		return E.New("debugserver: target is running")
+	}
+	if length == 0 {
+		return nil
+	}
+	lastByte, carry := bits.Add64(start, length-1, 0)
+	if carry != 0 {
+		return E.New("debugserver: memory region overflows uint64: start=0x", strconv.FormatUint(start, 16), " length=0x", strconv.FormatUint(length, 16))
+	}
+	opCtx, opCancel := context.WithCancelCause(ctx)
+	defer opCancel(nil)
+	stopSession := context.AfterFunc(s.ctx, func() { opCancel(net.ErrClosed) })
+	defer stopSession()
+
+	var reads []string
+	if err := s.client.prepareRange(opCtx, start&^(pageSize-1), lastByte&^(pageSize-1), &reads); err != nil {
+		return err
+	}
+	return s.client.prepareBatch(opCtx, reads)
+}
+
+func (s *Session) Close() error {
+	s.cancel()
+	s.ioMu.Lock()
+	defer s.ioMu.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	defer s.release()
+	if !s.attached || s.exited {
+		return s.client.conn.Close()
+	}
+
+	var err error
+	if s.running {
+		_ = s.client.conn.SetDeadline(time.Now().Add(replyTimeout))
+		written := make(chan error, 1)
+		go func() {
+			_, writeErr := s.client.conn.Write([]byte{0x03})
+			written <- writeErr
+		}()
+		reply, receiveErr := s.client.receive()
+		if receiveErr != nil {
+			_ = s.client.conn.SetDeadline(time.Now())
+		} else if isExitReply(reply) {
+			_ = s.client.conn.SetWriteDeadline(time.Now())
+		}
+		writeErr := <-written
+		_ = s.client.conn.SetDeadline(time.Time{})
+		switch {
+		case receiveErr == nil && isExitReply(reply):
+			s.running = false
+			s.exited = true
+			s.attached = false
+			return s.client.conn.Close()
+		case receiveErr == nil && writeErr == nil && isStopReply(reply):
+			s.running = false
+		case receiveErr == nil && writeErr == nil:
+			s.running = false
+			err = replyError("interrupt", reply)
+		default:
+			err = E.Cause(E.Errors(writeErr, receiveErr), "debugserver: interrupt")
+		}
+	}
+
+	var detachErr error
+	if !s.running {
+		detachErr = s.client.commands(context.Background(), "D")
+	}
+	s.attached = false
+	_ = s.client.conn.Close()
+	signalErr := s.signalDetach()
+	return E.Errors(err, detachErr, signalErr)
+}
+
+func (s *Session) signalDetach() error {
+	ctx, cancel := context.WithTimeout(context.Background(), replyTimeout)
+	defer cancel()
+	_, err := apps.Signal(ctx, s.device, s.pid, darwinSIGCONT)
+	return err
+}
+
+func isResumeCommand(command string) bool {
+	if len(command) == 0 {
+		return false
+	}
+	switch command[0] {
+	case 'c', 'C', 's', 'S':
+		return true
+	}
+	return strings.HasPrefix(command, "vCont;")
+}
+
+func isStopReply(reply string) bool {
+	return strings.HasPrefix(reply, "T") || strings.HasPrefix(reply, "S")
+}
+
+func isExitReply(reply string) bool {
+	return strings.HasPrefix(reply, "W") || strings.HasPrefix(reply, "X")
 }
