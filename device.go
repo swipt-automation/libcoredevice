@@ -25,6 +25,7 @@ var (
 	ErrServiceLimit    = rsd.ErrServiceLimit
 	ErrNoReply         = E.New("the service closed the connection without a reply")
 	ErrServiceNotFound = E.New("the device does not offer the service")
+	ErrServicesChanged = E.New("the device reset its service list")
 )
 
 type DeviceInfo struct {
@@ -143,7 +144,8 @@ func (d *Device) watch() {
 				d.fail(E.Cause(err, "RSD connection closed"))
 				return
 			}
-			if message.Body["MessageType"] == "StartTls" {
+			switch message.Body["MessageType"] {
+			case "StartTls":
 				if message.Body["YesNo"] == true {
 					d.logger.Warn("the device asks for TLS on the RSD connection, which is not supported: ", fmt.Sprint(message.Body))
 					continue
@@ -153,9 +155,25 @@ func (d *Device) watch() {
 					d.fail(err)
 					return
 				}
-				continue
+			// remoted requests a Reset when the Developer Disk Image changes.
+			// It waits for Result=Ok before sending ResetGoahead and expecting
+			// a new handshake (iOS 17.3.1 21D61, 0x10000ae28..0x10000aee8,
+			// 0x10000c398..0x10000c6b8).
+			case "Reset":
+				if message.Flags&xpc.FlagWantingReply != 0 {
+					if err = d.rsdConn.Reply(message.ID, map[string]any{"Result": "Ok"}); err != nil {
+						d.fail(E.Cause(err, "acknowledge RSD reset"))
+						return
+					}
+					continue
+				}
+				fallthrough
+			case "ResetGoahead":
+				d.fail(ErrServicesChanged)
+				return
+			default:
+				d.logger.Debug("RSD message, flags ", message.Flags, ": ", fmt.Sprint(message.Body))
 			}
-			d.logger.Debug("RSD message, flags ", message.Flags, ": ", fmt.Sprint(message.Body))
 		}
 	}()
 	select {

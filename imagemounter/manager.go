@@ -26,10 +26,10 @@ type ManagerOptions struct {
 }
 
 type Manager struct {
-	options  ManagerOptions
-	relisted bool
-	replaced bool
-	current  bool
+	options      ManagerOptions
+	relisted     bool
+	replaced     bool
+	currentBuild string
 }
 
 func NewManager(options ManagerOptions) *Manager {
@@ -37,9 +37,6 @@ func NewManager(options ManagerOptions) *Manager {
 }
 
 func (m *Manager) Prepare(ctx context.Context, device *coredevice.Device) error {
-	if m.current && device.HasService(m.options.RequiredService) {
-		return nil
-	}
 	images := New(device, m.options.Logger)
 	current, knownVersion := version.Parse(device.Info().OSVersion)
 	// iOS installs the Developer Disk Image as a cryptex from 26.4 (pymobiledevice3
@@ -54,19 +51,17 @@ func (m *Manager) Prepare(ctx context.Context, device *coredevice.Device) error 
 		return E.Cause(err, "read the Developer Disk Image's state")
 	}
 	if status.Mounted != None {
+		if !device.HasService(m.options.RequiredService) && !m.relisted {
+			m.relisted = true
+			return ErrRemounted
+		}
 		if status.CryptexError == nil {
 			if err = m.update(ctx, images, status, variants[0]); err != nil {
 				return err
 			}
 		}
-		if device.HasService(m.options.RequiredService) {
-			m.relisted = false
-			return nil
-		}
-		if !m.relisted {
-			m.relisted = true
-			return ErrRemounted
-		}
+		m.relisted = false
+		m.replaced = false
 		return nil
 	}
 	if !status.DeveloperMode {
@@ -120,7 +115,7 @@ func (m *Manager) Prepare(ctx context.Context, device *coredevice.Device) error 
 }
 
 func (m *Manager) update(ctx context.Context, images *Client, status Status, preferred Variant) error {
-	if m.options.Directory == "" || status.Build == "" {
+	if m.options.Directory == "" || status.Build == "" || status.Build == m.currentBuild {
 		return nil
 	}
 	variant := preferred
@@ -140,13 +135,17 @@ func (m *Manager) update(ctx context.Context, images *Client, status Status, pre
 		return E.Cause1(ErrMountFailed, E.Cause(err, "compare the Developer Disk Image's version"))
 	}
 	if !outdated {
-		m.replaced = false
-		m.current = m.options.Immutable
+		if m.options.Immutable {
+			m.currentBuild = status.Build
+		}
 		return nil
 	}
 	if m.replaced {
 		m.options.Logger.Warn("the Developer Disk Image ", status.Build, " is still older than ", image.Build(), " after replacing it")
 		return nil
+	}
+	if err = images.device.Err(); err != nil {
+		return err
 	}
 	m.options.Logger.Info("replacing the Developer Disk Image ", status.Build, " with ", image.Build())
 	if variant == Cryptex {
@@ -157,6 +156,9 @@ func (m *Manager) update(ctx context.Context, images *Client, status Status, pre
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if cause := images.device.Err(); cause != nil {
+			return cause
 		}
 		m.options.Logger.Warn(E.Cause(err, "replace the Developer Disk Image ", status.Build, " with ", image.Build()))
 	}

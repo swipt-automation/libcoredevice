@@ -468,6 +468,14 @@ func (c *Conn) SendContext(ctx context.Context, body map[string]any, wantReply b
 	return err
 }
 
+func (c *Conn) Reply(id uint64, body map[string]any) error {
+	data, err := Marshal(Message{Flags: FlagAlwaysSet | FlagData | FlagReply, ID: id, Body: body})
+	if err != nil {
+		return err
+	}
+	return c.writeData(context.Background(), replyStream, data, false)
+}
+
 // RemoteXPC numbers each side's messages with its own parity, the
 // initiator's odd and the listener's even, and aborts with "Attempted to send
 // non-reply msg on the reply channel" when asked to reply to an ID of the
