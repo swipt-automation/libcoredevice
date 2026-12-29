@@ -50,6 +50,7 @@ func ConnectProxy(ctx context.Context, conn net.Conn, options TransportOptions) 
 		proxy: client, clientName: options.ClientName, logger: cmp.Or(options.Logger, logger.NOP()),
 		done: make(chan struct{}), services: desc.Services,
 		remoteAddress: desc.Address, localAddress: desc.LocalAddress,
+		resetCh: make(chan struct{}),
 	}
 	d.setProperties(properties.Body)
 	go func() {
@@ -82,11 +83,12 @@ const (
 func RegisterDevice(server *proxy.Server, d *Device) {
 	server.Manage(remoteLockdownService, diagnosticsService, springboardService)
 	server.Handle("device", "", func(ctx context.Context, call *proxy.Call) error {
-		props, err := xpc.Marshal(xpc.Message{Body: d.info.Properties})
+		properties, services := d.snapshot()
+		props, err := xpc.Marshal(xpc.Message{Body: properties})
 		if err != nil {
 			return err
 		}
-		return call.Accept(deviceDescription{props, d.services, d.Address(), d.LocalAddress()})
+		return call.Accept(deviceDescription{props, services, d.Address(), d.LocalAddress()})
 	})
 	server.Handle("service", "", func(ctx context.Context, call *proxy.Call) error {
 		var name string

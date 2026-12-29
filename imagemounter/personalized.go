@@ -22,7 +22,10 @@ import (
 // pymobiledevice3 queries the device for an existing personalization
 // manifest before requesting a ticket from TSS (pymobiledevice3 9c33842,
 // pymobiledevice3/services/mobile_image_mounter.py:396-406).
-func (c *Client) mountPersonalized(ctx context.Context, image *Image) error {
+// MobileStorageMounter copies the DDI nonce from img4_nonce_domain and only
+// rolls it on explicit roll-nonce commands, not on unmount or RSD reset
+// (iOS 27.3 24C5037i, MobileStorageMounter 0x10000e95c, 0x10000ed74).
+func (c *Client) preparePersonalized(ctx context.Context, image *Image) (func(ctx context.Context) error, error) {
 	var (
 		identifiers map[string]any
 		identity    buildIdentity
@@ -56,37 +59,40 @@ func (c *Client) mountPersonalized(ctx context.Context, image *Image) error {
 		return err
 	})
 	if err != nil {
-		return err
-	}
-	// go-ios and pymobiledevice3 query the nonce on the connection used to
-	// upload and mount the image (go-ios ca2c56d,
-	// ios/imagemounter/personalized_image_mounter.go:88-140; pymobiledevice3
-	// 9c33842, pymobiledevice3/services/mobile_image_mounter.py:404-414,432).
-	return c.withMounter(ctx, func(conn *mounterConn) error {
-		if ticket == nil {
-			c.logger.Info("requesting a Developer Disk Image ticket from Apple")
-			var err error
-			if ticket, err = c.personalizedTicket(ctx, conn, identity, identifiers); err != nil {
-				return err
-			}
-		}
-		if err := conn.upload(ctx, content, ticket); err != nil {
-			return err
-		}
-		if err := conn.mount(ticket, trustCache); err != nil {
-			return err
-		}
-		c.logger.Info("mounted the personalized Developer Disk Image")
-		return conn.hangUp()
-	})
-}
-
-func (c *Client) personalizedTicket(ctx context.Context, conn *mounterConn, identity buildIdentity, identifiers map[string]any) ([]byte, error) {
-	ecid, err := c.ecid(ctx)
-	if err != nil {
 		return nil, err
 	}
-	nonce, err := conn.nonce()
+	if ticket == nil {
+		var nonce []byte
+		err = c.withMounter(ctx, func(conn *mounterConn) error {
+			var err error
+			nonce, err = conn.nonce()
+			return err
+		})
+		if err != nil {
+			return nil, err
+		}
+		c.logger.Info("requesting a Developer Disk Image ticket from Apple")
+		ticket, err = c.personalizedTicket(ctx, identity, identifiers, nonce)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return func(ctx context.Context) error {
+		return c.withMounter(ctx, func(conn *mounterConn) error {
+			if err := conn.upload(ctx, content, ticket); err != nil {
+				return err
+			}
+			if err := conn.mount(ticket, trustCache); err != nil {
+				return err
+			}
+			c.logger.Info("mounted the personalized Developer Disk Image")
+			return conn.hangUp()
+		})
+	}, nil
+}
+
+func (c *Client) personalizedTicket(ctx context.Context, identity buildIdentity, identifiers map[string]any, nonce []byte) ([]byte, error) {
+	ecid, err := c.ecid(ctx)
 	if err != nil {
 		return nil, err
 	}

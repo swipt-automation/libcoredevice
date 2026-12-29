@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/netip"
 	"sync"
+	"time"
 
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
@@ -25,7 +27,6 @@ var (
 	ErrServiceLimit    = rsd.ErrServiceLimit
 	ErrNoReply         = E.New("the service closed the connection without a reply")
 	ErrServiceNotFound = E.New("the device does not offer the service")
-	ErrServicesChanged = E.New("the device reset its service list")
 )
 
 type DeviceInfo struct {
@@ -54,7 +55,17 @@ type Device struct {
 	done          chan struct{}
 	closeOnce     sync.Once
 	err           error
+
+	identity   uuid.UUID
+	ctx        context.Context
+	cancel     context.CancelFunc
+	rsdMu      sync.Mutex
+	servicesMu sync.RWMutex
+	resetGen   uint64
+	resetCh    chan struct{}
 }
+
+const rsdReconnectTimeout = 10 * time.Second
 
 type controlSession interface {
 	io.Closer
@@ -74,12 +85,17 @@ func Connect(ctx context.Context, transport *Transport) (*Device, error) {
 			return nil, err
 		}
 	}
+	deviceCtx, cancel := context.WithCancel(context.Background())
 	d := &Device{
 		tunnel:     tun,
 		session:    transport.session,
 		clientName: transport.clientName,
 		logger:     transport.logger,
 		done:       make(chan struct{}),
+		identity:   transport.identity,
+		ctx:        deviceCtx,
+		cancel:     cancel,
+		resetCh:    make(chan struct{}),
 	}
 	err = d.handshake(ctx, transport.identity)
 	if err != nil {
@@ -90,23 +106,33 @@ func Connect(ctx context.Context, transport *Transport) (*Device, error) {
 	return d, nil
 }
 
-func (d *Device) handshake(ctx context.Context, identity uuid.UUID) error {
+func (d *Device) dialRSD(ctx context.Context, identity uuid.UUID) (*xpc.Conn, *rsd.Peer, error) {
 	port := d.tunnel.Parameters().ServerRSDPort
 	if port == 0 {
 		port = rsd.Port
 	}
 	conn, err := d.tunnel.DialTCP(ctx, port)
 	if err != nil {
-		return E.Cause(err, "connect to RSD")
+		return nil, nil, E.Cause(err, "connect to RSD")
 	}
-	d.rsdConn, err = xpc.NewConn(ctx, conn, d.logger)
+	rsdConn, err := xpc.NewConn(ctx, conn, d.logger)
 	if err != nil {
-		return E.Cause(err, "connect to RSD")
+		return nil, nil, E.Cause(err, "connect to RSD")
 	}
-	peer, err := rsd.Handshake(ctx, d.rsdConn, identity)
+	peer, err := rsd.Handshake(ctx, rsdConn, identity)
+	if err != nil {
+		rsdConn.Close()
+		return nil, nil, err
+	}
+	return rsdConn, peer, nil
+}
+
+func (d *Device) handshake(ctx context.Context, identity uuid.UUID) error {
+	rsdConn, peer, err := d.dialRSD(ctx, identity)
 	if err != nil {
 		return err
 	}
+	d.rsdConn = rsdConn
 	d.services = peer.Services
 	properties := peer.Properties
 	d.setProperties(properties)
@@ -138,11 +164,27 @@ func (d *Device) watch() {
 		}()
 	}
 	go func() {
+		d.rsdMu.Lock()
+		conn := d.rsdConn
+		d.rsdMu.Unlock()
+		var resetPending bool
 		for {
-			message, err := d.rsdConn.ReceiveMessage(context.Background())
+			message, err := conn.ReceiveMessage(d.ctx)
 			if err != nil {
-				d.fail(E.Cause(err, "RSD connection closed"))
-				return
+				if d.ctx.Err() != nil {
+					return
+				}
+				if !resetPending {
+					d.fail(E.Cause(err, "RSD connection closed"))
+					return
+				}
+				conn, err = d.reconnectRSD()
+				if err != nil {
+					d.fail(E.Cause(err, "reconnect RSD after reset"))
+					return
+				}
+				resetPending = false
+				continue
 			}
 			switch message.Body["MessageType"] {
 			case "StartTls":
@@ -150,27 +192,34 @@ func (d *Device) watch() {
 					d.logger.Warn("the device asks for TLS on the RSD connection, which is not supported: ", fmt.Sprint(message.Body))
 					continue
 				}
-				err = rsd.DeclineTLS(d.rsdConn)
+				err = rsd.DeclineTLS(conn)
 				if err != nil {
 					d.fail(err)
 					return
 				}
 			// remoted requests a Reset when the Developer Disk Image changes.
-			// It waits for Result=Ok before sending ResetGoahead and expecting
-			// a new handshake (iOS 17.3.1 21D61, 0x10000ae28..0x10000aee8,
-			// 0x10000c398..0x10000c6b8).
+			// It waits for Result=Ok before sending ResetGoahead, after which
+			// the listener on ServerRSDPort accepts a new RSD handshake on the
+			// same tunnel while existing service sockets stay open (iOS 17.3.1
+			// 21D61, 0x100007f3c, 0x10000ae28..0x10000aee8, 0x10000c398..0x10000c6b8;
+			// iOS 27.3 24C5037i, 0x100007f3c, 0x10000a684..0x10000a72c).
 			case "Reset":
 				if message.Flags&xpc.FlagWantingReply != 0 {
-					if err = d.rsdConn.Reply(message.ID, map[string]any{"Result": "Ok"}); err != nil {
+					if err = conn.Reply(message.ID, map[string]any{"Result": "Ok"}); err != nil {
 						d.fail(E.Cause(err, "acknowledge RSD reset"))
 						return
 					}
+					resetPending = true
 					continue
 				}
 				fallthrough
 			case "ResetGoahead":
-				d.fail(ErrServicesChanged)
-				return
+				conn, err = d.reconnectRSD()
+				if err != nil {
+					d.fail(E.Cause(err, "reconnect RSD after reset"))
+					return
+				}
+				resetPending = false
 			default:
 				d.logger.Debug("RSD message, flags ", message.Flags, ": ", fmt.Sprint(message.Body))
 			}
@@ -183,13 +232,76 @@ func (d *Device) watch() {
 	}
 }
 
+func (d *Device) reconnectRSD() (*xpc.Conn, error) {
+	d.rsdMu.Lock()
+	old := d.rsdConn
+	d.rsdConn = nil
+	d.rsdMu.Unlock()
+	if old != nil {
+		old.Close()
+	}
+	ctx, cancel := context.WithTimeout(d.ctx, rsdReconnectTimeout)
+	defer cancel()
+	rsdConn, peer, err := d.dialRSD(ctx, d.identity)
+	if err != nil {
+		return nil, err
+	}
+	d.rsdMu.Lock()
+	select {
+	case <-d.done:
+		d.rsdMu.Unlock()
+		rsdConn.Close()
+		return nil, d.err
+	default:
+		d.rsdConn = rsdConn
+		d.rsdMu.Unlock()
+	}
+	d.servicesMu.Lock()
+	d.services = peer.Services
+	d.setProperties(peer.Properties)
+	d.resetGen++
+	gen := d.resetGen
+	close(d.resetCh)
+	d.resetCh = make(chan struct{})
+	info := d.info
+	serviceCount := len(d.services)
+	d.servicesMu.Unlock()
+	d.invalidateQueried(gen)
+	d.logger.Debug("reconnected RSD to device ", info.UDID, ": ", info.ProductType, " ", info.OSVersion,
+		", protocol version ", peer.MessagingProtocolVersion, ", ", serviceCount, " services (reset ", gen, ")")
+	return rsdConn, nil
+}
+
+func (d *Device) invalidateQueried(gen uint64) {
+	d.queried.Range(func(_, value any) bool {
+		service := value.(*queriedService)
+		select {
+		case service.access <- struct{}{}:
+			if service.conn != nil && service.gen < gen {
+				service.conn.Close()
+				service.conn = nil
+			}
+			<-service.access
+		default:
+		}
+		return true
+	})
+}
+
 func (d *Device) fail(err error) {
 	d.closeOnce.Do(func() {
 		d.logger.Debug("device connection closed: ", err)
 		d.err = err
 		close(d.done)
-		if d.rsdConn != nil {
-			d.rsdConn.Close()
+		if d.cancel != nil {
+			d.cancel()
+		}
+		d.rsdMu.Lock()
+		rsdConn := d.rsdConn
+		d.rsdConn = nil
+		d.rsdMu.Unlock()
+		if rsdConn != nil {
+			rsdConn.Close()
 		}
 		if d.proxy != nil {
 			d.proxy.Close()
@@ -225,16 +337,23 @@ func (d *Device) ClientName() string {
 }
 
 func (d *Device) Info() DeviceInfo {
-	return d.info
+	d.servicesMu.RLock()
+	info := d.info
+	d.servicesMu.RUnlock()
+	return info
 }
 
 func (d *Device) HasService(name string) bool {
+	d.servicesMu.RLock()
 	_, found := d.services[name]
+	d.servicesMu.RUnlock()
 	return found
 }
 
 func (d *Device) DialService(ctx context.Context, name string) (net.Conn, error) {
+	d.servicesMu.RLock()
 	port, found := d.services[name]
+	d.servicesMu.RUnlock()
 	if !found {
 		return nil, E.Extend(ErrServiceNotFound, name)
 	}
@@ -259,6 +378,7 @@ func (d *Device) DialShim(ctx context.Context, name string) (*plistconn.Conn, er
 type queriedService struct {
 	access chan struct{}
 	conn   *plistconn.Conn
+	gen    uint64
 }
 
 func (d *Device) Query(ctx context.Context, name string, message map[string]any, reply any) error {
@@ -274,13 +394,22 @@ func (d *Device) Query(ctx context.Context, name string, message map[string]any,
 	}
 	defer func() { <-service.access }()
 	for {
+		gen := d.ResetGen()
+		if service.conn != nil && service.gen != gen {
+			service.conn.Close()
+			service.conn = nil
+		}
 		reused := service.conn != nil
 		if !reused {
 			conn, err := d.DialShim(ctx, name)
 			if err != nil {
+				if ctx.Err() == nil && !d.Closed() && d.ResetGen() != gen {
+					continue
+				}
 				return err
 			}
 			service.conn = conn
+			service.gen = gen
 		}
 		err := service.conn.Request(ctx, message, reply)
 		if err == nil {
@@ -291,7 +420,7 @@ func (d *Device) Query(ctx context.Context, name string, message map[string]any,
 		if ctx.Err() != nil || d.Closed() {
 			return err
 		}
-		if !reused {
+		if !reused && d.ResetGen() == gen {
 			if errors.Is(err, io.EOF) {
 				return ErrNoReply
 			}
@@ -370,4 +499,38 @@ func (d *Device) Err() error {
 	default:
 		return nil
 	}
+}
+
+func (d *Device) ResetGen() uint64 {
+	d.servicesMu.RLock()
+	gen := d.resetGen
+	d.servicesMu.RUnlock()
+	return gen
+}
+
+func (d *Device) WaitReset(ctx context.Context, since uint64) (uint64, error) {
+	for {
+		d.servicesMu.RLock()
+		gen := d.resetGen
+		ch := d.resetCh
+		d.servicesMu.RUnlock()
+		if gen > since {
+			return gen, nil
+		}
+		select {
+		case <-ch:
+		case <-d.done:
+			return gen, d.err
+		case <-ctx.Done():
+			return gen, ctx.Err()
+		}
+	}
+}
+
+func (d *Device) snapshot() (map[string]any, map[string]uint16) {
+	d.servicesMu.RLock()
+	properties := d.info.Properties
+	services := maps.Clone(d.services)
+	d.servicesMu.RUnlock()
+	return properties, services
 }

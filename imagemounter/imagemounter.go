@@ -6,8 +6,10 @@ package imagemounter
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
@@ -38,6 +40,8 @@ const (
 	// pymobiledevice3 unmounts the personalized image at this path
 	// (pymobiledevice3 9537c0a, pymobiledevice3/services/mobile_image_mounter.py:448-450).
 	developerMountPath = "/System/Developer"
+
+	resetWaitTimeout = 5 * time.Second
 )
 
 var (
@@ -96,6 +100,9 @@ func (c *Client) Status(ctx context.Context) (Status, error) {
 		if ctx.Err() != nil {
 			return Status{}, ctx.Err()
 		}
+		if cause := c.device.Err(); cause != nil {
+			return Status{}, cause
+		}
 		c.logger.Warn(E.Cause(err, "list installed cryptexes"))
 		status.CryptexError = err
 	}
@@ -116,14 +123,26 @@ func (c *Client) Mount(ctx context.Context, image *Image, variant Variant) error
 	if !status.DeveloperMode {
 		return ErrDeveloperModeOff
 	}
-	if variant == Personalized {
-		return c.mountPersonalized(ctx, image)
+	if err = checkUnlocked(ctx, c.device); err != nil {
+		return err
 	}
-	install, err := c.prepareCryptex(ctx, image)
+	install, err := c.prepare(ctx, image, variant)
 	if err != nil {
 		return err
 	}
-	return install(ctx)
+	gen := c.device.ResetGen()
+	if err = install(ctx); err != nil {
+		return err
+	}
+	_, err = waitReset(ctx, c.device, gen)
+	return err
+}
+
+func (c *Client) prepare(ctx context.Context, image *Image, variant Variant) (func(ctx context.Context) error, error) {
+	if variant == Personalized {
+		return c.preparePersonalized(ctx, image)
+	}
+	return c.prepareCryptex(ctx, image)
 }
 
 func (c *Client) Unmount(ctx context.Context, variant Variant) error {
@@ -144,18 +163,44 @@ func (c *Client) Unmount(ctx context.Context, variant Variant) error {
 	return err
 }
 
-// cryptexd installed on the same tunnel after UnmountImage (iOS 27.3 24C5037i)
-// and answered on it after uninstall (iOS 27.0.1 24A446).
-func (c *Client) ReplaceWithCryptex(ctx context.Context, image *Image, mounted Variant) error {
-	install, err := c.prepareCryptex(ctx, image)
-	if err != nil {
+// cryptexd blocks indefinitely waiting for device unlock if install loads a
+// trust cache while the device is locked, stalling copy-installed queries until
+// unlock (iOS 27.3 24C5037i, cryptexd 0x1000200fc, 0x10003ccac..0x10003d268).
+func checkUnlocked(ctx context.Context, device *coredevice.Device) error {
+	locked, err := device.Locked(ctx)
+	switch {
+	case err == nil:
+		if locked {
+			return coredevice.ErrLocked
+		}
+		return nil
+	case errors.Is(err, coredevice.ErrLocked):
+		return coredevice.ErrLocked
+	case errors.Is(err, coredevice.ErrServiceNotFound):
+		return nil
+	case ctx.Err() != nil:
+		return ctx.Err()
+	case device.Err() != nil:
+		return device.Err()
+	default:
 		return err
 	}
-	err = c.Unmount(ctx, mounted)
-	if err != nil {
-		return err
+}
+
+func waitReset(ctx context.Context, device *coredevice.Device, since uint64) (uint64, error) {
+	waitCtx, cancel := context.WithTimeout(ctx, resetWaitTimeout)
+	defer cancel()
+	gen, err := device.WaitReset(waitCtx, since)
+	if err == nil {
+		return gen, nil
 	}
-	return install(ctx)
+	if ctx.Err() != nil {
+		return gen, ctx.Err()
+	}
+	if cause := device.Err(); cause != nil {
+		return gen, cause
+	}
+	return gen, nil
 }
 
 func (c *Client) ecid(ctx context.Context) (uint64, error) {

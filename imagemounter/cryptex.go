@@ -10,9 +10,11 @@ import (
 	"encoding/binary"
 	"fmt"
 	"os"
+	"slices"
 
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
+	"github.com/swipt-automation/libcoredevice"
 	"github.com/swipt-automation/libcoredevice/internal/nserror"
 	"github.com/swipt-automation/libcoredevice/internal/xpc"
 )
@@ -27,6 +29,10 @@ const (
 	// idevice sends nonce_persistence for both persistence fields
 	// (idevice d32c818, idevice/src/services/cryptexd.rs:273-274).
 	cryptexNoncePersistence = 1
+
+	cryptexPOSIXDomain = "com.apple.security.cryptex.posix"
+	nsPOSIXDomain      = "NSPOSIXErrorDomain"
+	posixEEXIST        = 17
 )
 
 var cryptexFiles = []struct {
@@ -51,6 +57,28 @@ func (e *CryptexError) Error() string {
 		return fmt.Sprintf("imagemounter: cryptexd %s: error %d", e.Routine, e.Code)
 	}
 	return fmt.Sprintf("imagemounter: cryptexd %s: %s", e.Routine, nserror.Describe(e.levels))
+}
+
+// CoreDeviceService treats POSIX EEXIST (17) in NSPOSIXErrorDomain or
+// com.apple.security.cryptex.posix in cryptexd's underlying error chain as an
+// existing DDI cryptex mount (macOS 27.3 26C60, CoreDeviceService
+// 0x100047dec..0x100047f64).
+func (e *CryptexError) Unwrap() error {
+	if e.Routine != "install" {
+		return nil
+	}
+	if len(e.levels) == 0 {
+		if e.Code == posixEEXIST {
+			return ErrAlreadyMounted
+		}
+		return nil
+	}
+	if slices.ContainsFunc(e.levels, func(level nserror.Level) bool {
+		return level.Code == posixEEXIST && (level.Domain == cryptexPOSIXDomain || level.Domain == nsPOSIXDomain)
+	}) {
+		return ErrAlreadyMounted
+	}
+	return nil
 }
 
 func (c *Client) prepareCryptex(ctx context.Context, image *Image) (func(ctx context.Context) error, error) {
@@ -141,12 +169,13 @@ func cryptexProperties(identity buildIdentity) (map[string]any, error) {
 // (pymobiledevice3 9c33842, pymobiledevice3/services/cryptexd.py:476-500).
 func (c *Client) install(ctx context.Context, files []resolvedFile, ticket []byte, properties map[string]any) error {
 	argv := map[string]any{
-		"auth":                uint64(0),
-		"client-version":      uint64(cryptexClientVersion),
-		"cryptex1-properties": properties,
-		"image-type-index":    int64(cryptexImageTypeIndex),
-		"nonce-persistence":   uint64(cryptexNoncePersistence),
-		"persistence":         uint64(cryptexPersistence),
+		"auth":                  uint64(0),
+		"client-version":        uint64(cryptexClientVersion),
+		"cryptex1-properties":   properties,
+		"enable-install-events": true,
+		"image-type-index":      int64(cryptexImageTypeIndex),
+		"nonce-persistence":     uint64(cryptexNoncePersistence),
+		"persistence":           uint64(cryptexPersistence),
 	}
 	sizes := make([]int64, len(cryptexFiles))
 	for index, file := range cryptexFiles {
@@ -238,14 +267,14 @@ func (c *Client) invokeCryptexd(ctx context.Context, routine string, argv map[st
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
-	reply, err := exchangeCryptexd(conn, routine, argv, send)
+	reply, err := exchangeCryptexd(ctx, conn, routine, argv, send)
 	if err != nil && ctx.Err() != nil {
 		return nil, E.Cause(ctx.Err(), "imagemounter: cryptexd ", routine)
 	}
 	return reply, err
 }
 
-func exchangeCryptexd(conn *xpc.Conn, routine string, argv map[string]any, send func(conn *xpc.Conn) error) (map[string]any, error) {
+func exchangeCryptexd(ctx context.Context, conn *xpc.Conn, routine string, argv map[string]any, send func(conn *xpc.Conn) error) (map[string]any, error) {
 	err := conn.Send(map[string]any{"routine": routine, "argv": argv}, true)
 	if err != nil {
 		return nil, E.Cause(err, "imagemounter: send cryptexd ", routine)
@@ -255,11 +284,22 @@ func exchangeCryptexd(conn *xpc.Conn, routine string, argv map[string]any, send 
 			return nil, err
 		}
 	}
-	reply, err := conn.Receive()
-	if err != nil {
-		return nil, E.Cause(err, "imagemounter: receive cryptexd ", routine, " reply")
+	for {
+		message, err := conn.ReceiveMessage(ctx)
+		if err != nil {
+			return nil, E.Cause(err, "imagemounter: receive cryptexd ", routine, " reply")
+		}
+		if message.Flags&xpc.FlagReply != 0 {
+			return cryptexReply(routine, message.Body)
+		}
+		// With enable-install-events set, cryptexd sends a one-way event 0
+		// message when loading the trust cache blocks because the device is
+		// locked (iOS 27.3 24C5037i, cryptexd 0x10002d584..0x10002d618,
+		// 0x10003d510; macOS 27.3 26C60, CryptexKitHost 0x63c4c..0x63c88).
+		if event, ok := numberValue(message.Body["event"]); ok && event == 0 {
+			return nil, coredevice.ErrLocked
+		}
 	}
-	return cryptexReply(routine, reply)
 }
 
 // idevice treats a missing error field as zero, including for
