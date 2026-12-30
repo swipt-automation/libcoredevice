@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"time"
 
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
@@ -40,7 +41,14 @@ func DialRemotePairing(ctx context.Context, options RemotePairingOptions) (*Tran
 	if address := options.Address.Addr().Unmap(); address.IsLoopback() || address.IsUnspecified() {
 		return nil, ErrLoopbackAddress
 	}
-	var dialer net.Dialer
+	dialer := net.Dialer{
+		KeepAliveConfig: net.KeepAliveConfig{
+			Enable:   true,
+			Idle:     15 * time.Second,
+			Interval: 5 * time.Second,
+			Count:    3,
+		},
+	}
 	conn, err := dialer.DialContext(ctx, "tcp", options.Address.String())
 	if err != nil {
 		return nil, E.Cause(err, "connect to remote pairing")

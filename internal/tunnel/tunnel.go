@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"strconv"
 	"sync"
+	"time"
 
 	tun "github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common/buf"
@@ -207,6 +208,10 @@ func (t *Tunnel) Parameters() *Parameters {
 	return t.parameters
 }
 
+func (t *Tunnel) Direct() bool {
+	return t.direct
+}
+
 func (t *Tunnel) LocalAddr() netip.AddrPort {
 	if t.direct {
 		t.addrAccess.Lock()
@@ -376,6 +381,12 @@ func (t *Tunnel) DialTCP(ctx context.Context, port uint16) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
+	_ = conn.SetKeepAliveConfig(net.KeepAliveConfig{
+		Enable:   true,
+		Idle:     30 * time.Second,
+		Interval: 5 * time.Second,
+		Count:    3,
+	})
 	return conn, nil
 }
 

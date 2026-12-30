@@ -84,6 +84,9 @@ type Conn struct {
 	queued            int
 	unacked           int64
 	settingsReceived  bool
+	nextPing          uint64
+	pings             map[uint64]chan struct{}
+	done              chan struct{}
 	err               error
 }
 
@@ -112,6 +115,7 @@ func NewConn(ctx context.Context, conn net.Conn, logger logger.ContextLogger) (*
 		},
 		nextStream:    5,
 		nextMessageID: 1,
+		done:          make(chan struct{}),
 	}
 	c.changed = sync.NewCond(&c.access)
 
@@ -276,9 +280,19 @@ func (c *Conn) handleFrame(kind, flags byte, id uint32, payload []byte) error {
 		c.access.Unlock()
 		return c.writeFrame(frameSettings, flagAck, 0, nil)
 	case framePing:
+		if len(payload) != 8 {
+			return E.New("xpc: PING frame of ", len(payload), " bytes, expected 8")
+		}
 		if flags&flagAck == 0 {
 			return c.writeFrame(framePing, flagAck, 0, payload)
 		}
+		token := binary.BigEndian.Uint64(payload)
+		c.access.Lock()
+		if ch := c.pings[token]; ch != nil {
+			delete(c.pings, token)
+			close(ch)
+		}
+		c.access.Unlock()
 	case frameGoAway:
 		if len(payload) < 8 {
 			return E.New("xpc: service closed the connection (GOAWAY)")
@@ -382,8 +396,52 @@ func (c *Conn) fail(err error) {
 	}
 	c.logger.Debug("RemoteXPC connection closed: ", err)
 	c.err = err
+	close(c.done)
 	c.conn.Close()
 	c.changed.Broadcast()
+}
+
+func (c *Conn) Ping(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.access.Lock()
+	if c.err != nil {
+		err := c.err
+		c.access.Unlock()
+		return err
+	}
+	c.nextPing++
+	token := c.nextPing
+	ch := make(chan struct{})
+	if c.pings == nil {
+		c.pings = make(map[uint64]chan struct{})
+	}
+	c.pings[token] = ch
+	c.access.Unlock()
+
+	defer func() {
+		c.access.Lock()
+		delete(c.pings, token)
+		c.access.Unlock()
+	}()
+
+	var payload [8]byte
+	binary.BigEndian.PutUint64(payload[:], token)
+	if err := c.writeFrame(framePing, 0, 0, payload[:]); err != nil {
+		return err
+	}
+	select {
+	case <-ch:
+		return nil
+	case <-c.done:
+		c.access.Lock()
+		err := c.err
+		c.access.Unlock()
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (c *Conn) wakeOnDone(ctx context.Context) func() bool {

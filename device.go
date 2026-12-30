@@ -1,6 +1,7 @@
 package coredevice
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -156,6 +157,11 @@ func (d *Device) setProperties(properties map[string]any) {
 	}
 }
 
+const (
+	rsdKeepaliveInterval = 20 * time.Second
+	rsdKeepaliveTimeout  = 10 * time.Second
+)
+
 func (d *Device) watch() {
 	if d.session != nil {
 		go func() {
@@ -163,10 +169,35 @@ func (d *Device) watch() {
 			d.fail(E.Cause(err, "device control connection closed"))
 		}()
 	}
+	if !d.tunnel.Direct() {
+		go func() {
+			ticker := time.NewTicker(rsdKeepaliveInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-d.done:
+					return
+				case <-ticker.C:
+				}
+				conn := d.rsdConnection()
+				if conn == nil {
+					continue
+				}
+				pingCtx, cancel := context.WithTimeout(d.ctx, rsdKeepaliveTimeout)
+				err := conn.Ping(pingCtx)
+				cancel()
+				if err != nil {
+					d.logger.Debug(E.Cause(err, "RSD keepalive failed"))
+					conn.Close()
+				}
+			}
+		}()
+	}
 	go func() {
-		d.rsdMu.Lock()
-		conn := d.rsdConn
-		d.rsdMu.Unlock()
+		conn := d.rsdConnection()
+		if conn == nil {
+			return
+		}
 		var resetPending bool
 		for {
 			message, err := conn.ReceiveMessage(d.ctx)
@@ -467,6 +498,22 @@ func (s *ServiceState[T]) For(device *Device) T {
 	}
 	actual, _ := device.state.LoadOrStore(s, s.New())
 	return actual.(T)
+}
+
+func (d *Device) rsdConnection() *xpc.Conn {
+	d.rsdMu.Lock()
+	defer d.rsdMu.Unlock()
+	return d.rsdConn
+}
+
+func (d *Device) Ping(ctx context.Context) error {
+	if d.Closed() {
+		return cmp.Or(d.Err(), net.ErrClosed)
+	}
+	if conn := d.rsdConnection(); conn != nil {
+		return conn.Ping(ctx)
+	}
+	return nil
 }
 
 func (d *Device) Close() error {
