@@ -3,9 +3,13 @@ package rsd
 import (
 	"context"
 	"fmt"
+	"maps"
+	"math"
 	"net"
+	"slices"
 	"strconv"
 
+	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/swipt-automation/libcoredevice/internal/plistconn"
 	"github.com/swipt-automation/libcoredevice/internal/xpc"
@@ -37,10 +41,22 @@ const (
 // 0x1000076c4..0x100007728).
 const tlsPolicyDisabled = 1
 
+type ServiceDetail struct {
+	Port                uint16
+	Entitlement         string
+	EntitlementOverride any
+	Features            []string
+	ServiceVersion      int64
+	UsesRemoteXPC       *bool
+	EncryptSocketData   *bool
+	Properties          map[string]any
+}
+
 type Peer struct {
 	MessagingProtocolVersion uint64
 	Properties               map[string]any
 	Services                 map[string]uint16
+	ServiceDetails           map[string]ServiceDetail
 }
 
 func Handshake(ctx context.Context, conn *xpc.Conn, identity uuid.UUID) (*Peer, error) {
@@ -82,7 +98,10 @@ func DeclineTLS(conn *xpc.Conn) error {
 }
 
 func ParsePeer(body map[string]any) (*Peer, error) {
-	peer := &Peer{Services: map[string]uint16{}}
+	peer := &Peer{
+		Services:       map[string]uint16{},
+		ServiceDetails: map[string]ServiceDetail{},
+	}
 	peer.MessagingProtocolVersion, _ = unsigned(body["MessagingProtocolVersion"])
 	peer.Properties, _ = body["Properties"].(map[string]any)
 	services, isDictionary := body["Services"].(map[string]any)
@@ -96,8 +115,52 @@ func ParsePeer(body map[string]any) (*Peer, error) {
 			continue
 		}
 		peer.Services[name] = port
+		peer.ServiceDetails[name] = parseService(entry, port)
 	}
 	return peer, nil
+}
+
+func parseService(entry map[string]any, port uint16) ServiceDetail {
+	properties, _ := entry["Properties"].(map[string]any)
+	if properties == nil {
+		properties = maps.Clone(entry)
+		delete(properties, "Port")
+		delete(properties, "Entitlement")
+		delete(properties, "EntitlementOverride")
+		delete(properties, "Properties")
+	}
+	property := func(key string) any {
+		if value, ok := properties[key]; ok {
+			return value
+		}
+		return entry[key]
+	}
+	detail := ServiceDetail{Port: port, Properties: properties, EntitlementOverride: entry["EntitlementOverride"]}
+	detail.Entitlement, _ = entry["Entitlement"].(string)
+	switch features := property("Features").(type) {
+	case []any:
+		detail.Features = common.FilterIsInstance(features, func(value any) (string, bool) {
+			feature, ok := value.(string)
+			return feature, ok
+		})
+	case []string:
+		detail.Features = slices.Clone(features)
+	}
+	switch version := property("ServiceVersion").(type) {
+	case int64:
+		detail.ServiceVersion = version
+	case uint64:
+		if version <= math.MaxInt64 {
+			detail.ServiceVersion = int64(version)
+		}
+	}
+	if value, ok := property("UsesRemoteXPC").(bool); ok {
+		detail.UsesRemoteXPC = &value
+	}
+	if value, ok := property("EncryptSocketData").(bool); ok {
+		detail.EncryptSocketData = &value
+	}
+	return detail
 }
 
 func parsePort(value any) (uint16, error) {

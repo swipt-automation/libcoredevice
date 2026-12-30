@@ -9,9 +9,11 @@ import (
 	"maps"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
+	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/common/logger"
 	"github.com/swipt-automation/libcoredevice/internal/plistconn"
@@ -29,6 +31,8 @@ var (
 	ErrNoReply         = E.New("the service closed the connection without a reply")
 	ErrServiceNotFound = E.New("the device does not offer the service")
 )
+
+type ServiceDetail = rsd.ServiceDetail
 
 type DeviceInfo struct {
 	UDID         string
@@ -49,7 +53,7 @@ type Device struct {
 	session       controlSession
 	clientName    string
 	rsdConn       *xpc.Conn
-	services      map[string]uint16
+	peer          *rsd.Peer
 	queried       sync.Map
 	info          DeviceInfo
 	logger        logger.ContextLogger
@@ -96,7 +100,6 @@ func Connect(ctx context.Context, transport *Transport) (*Device, error) {
 		identity:   transport.identity,
 		ctx:        deviceCtx,
 		cancel:     cancel,
-		resetCh:    make(chan struct{}),
 	}
 	err = d.handshake(ctx, transport.identity)
 	if err != nil {
@@ -134,27 +137,35 @@ func (d *Device) handshake(ctx context.Context, identity uuid.UUID) error {
 		return err
 	}
 	d.rsdConn = rsdConn
-	d.services = peer.Services
-	properties := peer.Properties
-	d.setProperties(properties)
+	d.setPeer(peer, 0)
 	d.logger.Debug("connected to device ", d.info.UDID, ": ", d.info.ProductType, " ", d.info.OSVersion,
-		", protocol version ", peer.MessagingProtocolVersion, ", ", len(d.services), " services")
+		", protocol version ", peer.MessagingProtocolVersion, ", ", len(peer.Services), " services")
 	return nil
 }
 
-func (d *Device) setProperties(properties map[string]any) {
-	d.info = DeviceInfo{Properties: properties}
-	d.info.UDID, _ = properties["UniqueDeviceID"].(string)
-	d.info.ProductType, _ = properties["ProductType"].(string)
-	d.info.OSVersion, _ = properties["OSVersion"].(string)
-	d.info.BuildVersion, _ = properties["BuildVersion"].(string)
-	d.info.DeviceClass, _ = properties["DeviceClass"].(string)
+func (d *Device) setPeer(peer *rsd.Peer, gen uint64) {
+	properties := peer.Properties
+	info := DeviceInfo{Properties: properties}
+	info.UDID, _ = properties["UniqueDeviceID"].(string)
+	info.ProductType, _ = properties["ProductType"].(string)
+	info.OSVersion, _ = properties["OSVersion"].(string)
+	info.BuildVersion, _ = properties["BuildVersion"].(string)
+	info.DeviceClass, _ = properties["DeviceClass"].(string)
 	switch ecid := properties["UniqueChipID"].(type) {
 	case uint64:
-		d.info.ECID = ecid
+		info.ECID = ecid
 	case int64:
-		d.info.ECID = uint64(ecid)
+		info.ECID = uint64(ecid)
 	}
+	d.servicesMu.Lock()
+	d.peer = peer
+	d.info = info
+	d.resetGen = gen
+	if d.resetCh != nil {
+		close(d.resetCh)
+	}
+	d.resetCh = make(chan struct{})
+	d.servicesMu.Unlock()
 }
 
 const (
@@ -287,19 +298,12 @@ func (d *Device) reconnectRSD() (*xpc.Conn, error) {
 		d.rsdConn = rsdConn
 		d.rsdMu.Unlock()
 	}
-	d.servicesMu.Lock()
-	d.services = peer.Services
-	d.setProperties(peer.Properties)
-	d.resetGen++
-	gen := d.resetGen
-	close(d.resetCh)
-	d.resetCh = make(chan struct{})
-	info := d.info
-	serviceCount := len(d.services)
-	d.servicesMu.Unlock()
+	gen := d.ResetGen() + 1
+	d.setPeer(peer, gen)
 	d.invalidateQueried(gen)
+	info := d.Info()
 	d.logger.Debug("reconnected RSD to device ", info.UDID, ": ", info.ProductType, " ", info.OSVersion,
-		", protocol version ", peer.MessagingProtocolVersion, ", ", serviceCount, " services (reset ", gen, ")")
+		", protocol version ", peer.MessagingProtocolVersion, ", ", len(peer.Services), " services (reset ", gen, ")")
 	return rsdConn, nil
 }
 
@@ -375,21 +379,61 @@ func (d *Device) Info() DeviceInfo {
 }
 
 func (d *Device) HasService(name string) bool {
-	d.servicesMu.RLock()
-	_, found := d.services[name]
-	d.servicesMu.RUnlock()
+	peer, _ := d.snapshot()
+	_, found := peer.Services[name]
 	return found
 }
 
-func (d *Device) DialService(ctx context.Context, name string) (net.Conn, error) {
-	d.servicesMu.RLock()
-	port, found := d.services[name]
-	d.servicesMu.RUnlock()
-	if !found {
-		return nil, E.Extend(ErrServiceNotFound, name)
+func (d *Device) Services() map[string]uint16 {
+	peer, _ := d.snapshot()
+	return maps.Clone(peer.Services)
+}
+
+func (d *Device) ServiceDetails() map[string]ServiceDetail {
+	peer, _ := d.snapshot()
+	details := make(map[string]ServiceDetail, len(peer.ServiceDetails))
+	for name, detail := range peer.ServiceDetails {
+		detail.Features = slices.Clone(detail.Features)
+		if detail.UsesRemoteXPC != nil {
+			detail.UsesRemoteXPC = new(*detail.UsesRemoteXPC)
+		}
+		if detail.EncryptSocketData != nil {
+			detail.EncryptSocketData = new(*detail.EncryptSocketData)
+		}
+		detail.EntitlementOverride = cloneProperty(detail.EntitlementOverride)
+		detail.Properties = cloneProperty(detail.Properties).(map[string]any)
+		details[name] = detail
 	}
+	return details
+}
+
+func cloneProperty(value any) any {
+	switch value := value.(type) {
+	case map[string]any:
+		properties := maps.Clone(value)
+		for key, v := range value {
+			properties[key] = cloneProperty(v)
+		}
+		return properties
+	case []any:
+		return common.Map(value, cloneProperty)
+	case []byte:
+		return slices.Clone(value)
+	case []string:
+		return slices.Clone(value)
+	default:
+		return value
+	}
+}
+
+func (d *Device) DialService(ctx context.Context, name string) (net.Conn, error) {
 	if d.proxy != nil {
 		return d.proxy.Open(ctx, "service", name, nil)
+	}
+	peer, _ := d.snapshot()
+	port, found := peer.Services[name]
+	if !found {
+		return nil, E.Extend(ErrServiceNotFound, name)
 	}
 	conn, err := d.tunnel.DialTCP(ctx, port)
 	if err != nil {
@@ -574,10 +618,8 @@ func (d *Device) WaitReset(ctx context.Context, since uint64) (uint64, error) {
 	}
 }
 
-func (d *Device) snapshot() (map[string]any, map[string]uint16) {
+func (d *Device) snapshot() (*rsd.Peer, uint64) {
 	d.servicesMu.RLock()
-	properties := d.info.Properties
-	services := maps.Clone(d.services)
-	d.servicesMu.RUnlock()
-	return properties, services
+	defer d.servicesMu.RUnlock()
+	return d.peer, d.resetGen
 }
