@@ -38,10 +38,11 @@ func RegisterProxy(server *proxy.Server, device *coredevice.Device) {
 		if err := call.Decode(&options); err != nil {
 			return err
 		}
-		if err := Launch(ctx, device, options); err != nil {
+		pid, err := Launch(ctx, device, options)
+		if err != nil {
 			return err
 		}
-		return call.Accept(nil)
+		return call.Accept(pid)
 	})
 	server.Handle("apps.signal", Service, func(ctx context.Context, call *proxy.Call) error {
 		var request signalRequest

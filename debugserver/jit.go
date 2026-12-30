@@ -38,11 +38,11 @@ func EnableJIT(ctx context.Context, device *coredevice.Device, pid uint64, memor
 		err = c.prepare(ctx, memory)
 	}
 	stop()
-	detachErr := c.detach(device, pid)
 	if err != nil {
+		_ = c.detachWithoutSignal()
 		return E.Errors(ctx.Err(), E.Cause(err, "debugserver: enable JIT for process ", pid))
 	}
-	return detachErr
+	return c.detach(device, pid)
 }
 
 func (c *client) attach(ctx context.Context, pid uint64) (string, error) {

@@ -24,9 +24,14 @@ const Service = "com.apple.internal.dt.remote.debugproxy"
 
 const replyTimeout = 3 * time.Second
 
+var ErrProcessExited = E.New("debugserver: process exited")
+
 type client struct {
 	conn   net.Conn
 	reader *bufio.Reader
+
+	stateMu sync.Mutex
+	state   SessionState
 }
 
 func dial(ctx context.Context, device *coredevice.Device) (*client, error) {
@@ -79,6 +84,12 @@ func (c *client) receive() (string, error) {
 		packet := decode(raw[:len(raw)-1])
 		if strings.HasPrefix(packet, "O") && packet != "OK" {
 			continue
+		}
+		if isExitReply(packet) {
+			c.stateMu.Lock()
+			c.state.Attached = false
+			c.state.Exited = true
+			c.stateMu.Unlock()
 		}
 		return packet, nil
 	}
@@ -191,6 +202,12 @@ func (c *client) resume(command string) error {
 	return err
 }
 
+type SessionState struct {
+	Attached bool
+	Resumed  bool
+	Exited   bool
+}
+
 type Session struct {
 	client  *client
 	device  *coredevice.Device
@@ -199,11 +216,9 @@ type Session struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
 
-	ioMu     sync.Mutex
-	attached bool
-	running  bool
-	exited   bool
-	closed   bool
+	ioMu    sync.Mutex
+	running bool
+	closed  bool
 }
 
 func Open(ctx context.Context, device *coredevice.Device, pid uint64) (*Session, error) {
@@ -230,11 +245,32 @@ func Open(ctx context.Context, device *coredevice.Device, pid uint64) (*Session,
 	}, nil
 }
 
+func (s *Session) State() SessionState {
+	s.client.stateMu.Lock()
+	defer s.client.stateMu.Unlock()
+	return s.client.state
+}
+
+func (s *Session) setAttached(attached bool) {
+	s.client.stateMu.Lock()
+	s.client.state.Attached = attached
+	s.client.stateMu.Unlock()
+}
+
+func (s *Session) markResumed() {
+	s.client.stateMu.Lock()
+	s.client.state.Resumed = true
+	s.client.stateMu.Unlock()
+}
+
 func (s *Session) SendCommand(ctx context.Context, command string, onResume func()) (string, error) {
 	s.ioMu.Lock()
 	defer s.ioMu.Unlock()
 	if s.closed {
 		return "", net.ErrClosed
+	}
+	if s.State().Exited {
+		return "", ErrProcessExited
 	}
 	if s.running {
 		return "", E.New("debugserver: target is running")
@@ -253,25 +289,17 @@ func (s *Session) SendCommand(ctx context.Context, command string, onResume func
 	}
 	reply := replies[0]
 	switch {
-	case strings.HasPrefix(command, "vAttach;"):
-		if isStopReply(reply) {
-			s.attached = true
-			s.exited = false
-			s.running = false
-		} else if isExitReply(reply) {
-			s.exited = true
-			s.attached = false
-		}
-	case command == "?":
-		if isExitReply(reply) {
-			s.exited = true
-			s.attached = false
-		}
+	case strings.HasPrefix(command, "vAttach;") && isStopReply(reply):
+		s.setAttached(true)
 	case (command == "D" || strings.HasPrefix(command, "D;")) && reply == "OK":
-		s.attached = false
+		s.setAttached(false)
 		s.running = false
-		if err := s.signalDetach(); err != nil {
+		running, err := s.signalDetach()
+		if err != nil {
 			return "", err
+		}
+		if running {
+			s.markResumed()
 		}
 	}
 	return reply, nil
@@ -305,6 +333,7 @@ func (s *Session) sendResume(ctx context.Context, command string, onResume func(
 	}
 
 	s.running = true
+	s.markResumed()
 	if onResume != nil {
 		onResume()
 	}
@@ -338,10 +367,6 @@ func (s *Session) sendResume(ctx context.Context, command string, onResume func(
 		return "", E.Cause(err, "debugserver: ", command)
 	}
 	s.running = false
-	if isExitReply(reply) {
-		s.exited = true
-		s.attached = false
-	}
 	return reply, nil
 }
 
@@ -374,6 +399,14 @@ func (s *Session) PrepareMemoryRegion(ctx context.Context, start, length uint64)
 }
 
 func (s *Session) Close() error {
+	return s.close(true)
+}
+
+func (s *Session) CloseWithoutDetach() error {
+	return s.close(false)
+}
+
+func (s *Session) close(detach bool) error {
 	s.cancel()
 	s.ioMu.Lock()
 	defer s.ioMu.Unlock()
@@ -382,7 +415,8 @@ func (s *Session) Close() error {
 	}
 	s.closed = true
 	defer s.release()
-	if !s.attached || s.exited {
+	if !detach || !s.State().Attached {
+		s.setAttached(false)
 		return s.client.conn.Close()
 	}
 
@@ -405,8 +439,6 @@ func (s *Session) Close() error {
 		switch {
 		case receiveErr == nil && isExitReply(reply):
 			s.running = false
-			s.exited = true
-			s.attached = false
 			return s.client.conn.Close()
 		case receiveErr == nil && writeErr == nil && isStopReply(reply):
 			s.running = false
@@ -422,17 +454,16 @@ func (s *Session) Close() error {
 	if !s.running {
 		detachErr = s.client.commands(context.Background(), "D")
 	}
-	s.attached = false
+	s.setAttached(false)
 	_ = s.client.conn.Close()
-	signalErr := s.signalDetach()
+	_, signalErr := s.signalDetach()
 	return E.Errors(err, detachErr, signalErr)
 }
 
-func (s *Session) signalDetach() error {
+func (s *Session) signalDetach() (bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), replyTimeout)
 	defer cancel()
-	_, err := apps.Signal(ctx, s.device, s.pid, darwinSIGCONT)
-	return err
+	return apps.Signal(ctx, s.device, s.pid, darwinSIGCONT)
 }
 
 func isResumeCommand(command string) bool {

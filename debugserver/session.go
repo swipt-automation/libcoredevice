@@ -118,9 +118,14 @@ func (c *client) runJIT(owner context.Context, device *coredevice.Device, pid ui
 	return c.detach(device, pid)
 }
 
-func (c *client) detach(device *coredevice.Device, pid uint64) error {
+func (c *client) detachWithoutSignal() error {
 	err := c.commands(context.Background(), "D")
 	c.conn.Close()
+	return err
+}
+
+func (c *client) detach(device *coredevice.Device, pid uint64) error {
+	err := c.detachWithoutSignal()
 	// To detach, debugserver clears the SIGSTOP of the process with PT_THUPDATE and the signal -1, which XNU refuses, so the
 	// process can stop after the detach (LLVM e57516a, lldb/tools/debugserver/source/MacOSX/MachProcess.mm:1955-1987;
 	// xnu-12377.1.9, bsd/kern/mach_process.c:481-486).

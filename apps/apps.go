@@ -86,6 +86,8 @@ type LaunchOptions struct {
 	BundleID          string
 	PayloadURL        string
 	Arguments         []string
+	Environment       map[string]string
+	StartStopped      bool
 	TerminateExisting bool
 	WithoutAnimation  bool
 }
@@ -96,13 +98,15 @@ type LaunchOptions struct {
 // 27B5028f CoreDeviceUtilities 0x396e18..0x396e50), which writes a keyed
 // container of relative and an optional base (swift-foundation e577ad6,
 // Sources/FoundationEssentials/URL/URL.swift:2048-2073).
-func Launch(ctx context.Context, device *coredevice.Device, options LaunchOptions) error {
+func Launch(ctx context.Context, device *coredevice.Device, options LaunchOptions) (uint64, error) {
 	if client := device.Proxy(); client != nil {
-		return client.Call(ctx, "apps.launch", options, nil)
+		var pid uint64
+		err := client.Call(ctx, "apps.launch", options, &pid)
+		return pid, err
 	}
 	end, err := (operationKey{bundleID: options.BundleID}).begin(ctx, device)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer end()
 	open := map[string]any{}
@@ -115,13 +119,13 @@ func Launch(ctx context.Context, device *coredevice.Device, options LaunchOption
 	}
 	platformOptions, err := plist.Marshal(open, plist.XMLFormat)
 	if err != nil {
-		return E.Cause(err, "apps: launch ", options.BundleID)
+		return 0, E.Cause(err, "apps: launch ", options.BundleID)
 	}
 	launchOptions := map[string]any{
 		"arguments":                     options.Arguments,
-		"environmentVariables":          map[string]any{},
+		"environmentVariables":          options.Environment,
 		"standardIOUsesPseudoterminals": true,
-		"startStopped":                  false,
+		"startStopped":                  options.StartStopped,
 		"terminateExisting":             options.TerminateExisting,
 		"user":                          map[string]any{"shortName": "mobile"},
 		"platformSpecificOptions":       platformOptions,
@@ -136,20 +140,35 @@ func Launch(ctx context.Context, device *coredevice.Device, options LaunchOption
 		"options":               launchOptions,
 		"standardIOIdentifiers": map[string]any{},
 	}
-	_, err = device.InvokeFeature(ctx, Service, launchFeature, input)
+	output, err := device.InvokeFeature(ctx, Service, launchFeature, input)
 	// CoreDeviceError 10004 is processTokenUnavailable, "The process identifier of the launched application could
 	// not be determined" (DDI 27B5028f CoreDeviceUtilities 0x1aa928..0x1aa9d0). Relaunching an app whose previous
 	// process is still exiting fails with it (iOS 27.2 24B115).
 	if featureError, isFeatureError := errors.AsType[*coredevice.FeatureError](err); isFeatureError && options.TerminateExisting && featureError.Code == errorCodeProcessUnknown {
-		_, err = device.InvokeFeature(ctx, Service, launchFeature, input)
+		output, err = device.InvokeFeature(ctx, Service, launchFeature, input)
 	}
 	if featureError, isFeatureError := errors.AsType[*coredevice.FeatureError](err); isFeatureError && featureError.CausedBy(openApplicationErrorDomain, openApplicationSecurity) {
-		return E.Cause1(ErrUntrusted, E.Cause(err, "apps: launch ", options.BundleID))
+		return 0, E.Cause1(ErrUntrusted, E.Cause(err, "apps: launch ", options.BundleID))
 	}
 	if err != nil {
-		return E.Cause(err, "apps: launch ", options.BundleID)
+		return 0, E.Cause(err, "apps: launch ", options.BundleID)
 	}
-	return nil
+	token, _ := output["processToken"].(map[string]any)
+	pid, ok := processIdentifier(token)
+	if !ok {
+		return 0, E.New("apps: launch ", options.BundleID, ": unexpected output: ", fmt.Sprint(output))
+	}
+	return pid, nil
+}
+
+func processIdentifier(token map[string]any) (uint64, bool) {
+	switch pid := token["processIdentifier"].(type) {
+	case int64:
+		return uint64(pid), pid >= 0
+	case uint64:
+		return pid, true
+	}
+	return 0, false
 }
 
 type Process struct {
@@ -177,15 +196,11 @@ func Processes(ctx context.Context, device *coredevice.Device) ([]Process, error
 	result := make([]Process, 0, len(tokens))
 	for _, value := range tokens {
 		token, _ := value.(map[string]any)
-		var process Process
-		switch pid := token["processIdentifier"].(type) {
-		case int64:
-			process.PID = uint64(pid)
-		case uint64:
-			process.PID = pid
-		default:
+		pid, ok := processIdentifier(token)
+		if !ok {
 			return nil, E.New("apps: unexpected process token: ", fmt.Sprint(value))
 		}
+		process := Process{PID: pid}
 		if executableURL, ok := token["executableURL"].(map[string]any); ok {
 			relative, _ := executableURL["relative"].(string)
 			parsed, err := url.Parse(relative)
