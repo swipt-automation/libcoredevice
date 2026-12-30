@@ -93,7 +93,6 @@ func (c *Client) sendInput(ctx context.Context, req inputRequest) error {
 }
 
 func RegisterProxy(server *proxy.Server, device *coredevice.Device) {
-	server.Manage(indigoService, universalService)
 	server.Handle("hid", "", func(ctx context.Context, call *proxy.Call) error {
 		var mode KeyboardMode
 		if err := call.Decode(&mode); err != nil {

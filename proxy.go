@@ -75,13 +75,7 @@ func (d *Device) proxyQuery(ctx context.Context, name string, message map[string
 	return err
 }
 
-const (
-	diagnosticsService = "com.apple.mobile.diagnostics_relay.shim.remote"
-	springboardService = "com.apple.springboardservices.shim.remote"
-)
-
 func RegisterDevice(server *proxy.Server, d *Device) {
-	server.Manage(remoteLockdownService, diagnosticsService, springboardService)
 	server.Handle("device", "", func(ctx context.Context, call *proxy.Call) error {
 		properties, services := d.snapshot()
 		props, err := xpc.Marshal(xpc.Message{Body: properties})
@@ -94,9 +88,6 @@ func RegisterDevice(server *proxy.Server, d *Device) {
 		var name string
 		if err := call.Decode(&name); err != nil {
 			return err
-		}
-		if !server.CanOpen(name) {
-			return E.Extend(ErrServiceNotFound, name)
 		}
 		service, err := d.DialService(ctx, name)
 		if err != nil {
@@ -114,21 +105,8 @@ func RegisterDevice(server *proxy.Server, d *Device) {
 		if err := call.Decode(&q); err != nil {
 			return err
 		}
-		switch q.Service {
-		case remoteLockdownService:
-			if q.Message["Request"] != "GetValue" {
-				return ErrServiceNotFound
-			}
-		case diagnosticsService:
-			if q.Message["Request"] != "IORegistry" {
-				return ErrServiceNotFound
-			}
-		case springboardService:
-			if q.Message["command"] != "getIconPNGData" && q.Message["command"] != "getIconState" {
-				return ErrServiceNotFound
-			}
-		default:
-			return ErrServiceNotFound
+		if !d.HasService(q.Service) {
+			return E.Extend(ErrServiceNotFound, q.Service)
 		}
 		call.Used(q.Service)
 		var reply any

@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"net"
-	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -26,7 +25,6 @@ type Server struct {
 	sessions sync.WaitGroup
 	serving  context.Context
 	shutdown context.CancelFunc
-	managed  map[string]bool
 	ctx      context.Context
 	cancel   context.CancelFunc
 	handlers map[string]method
@@ -40,7 +38,7 @@ func NewServer() *Server {
 	serving, shutdown := context.WithCancel(ctx)
 	return &Server{
 		ctx: ctx, cancel: cancel, serving: serving, shutdown: shutdown,
-		handlers: make(map[string]method), managed: make(map[string]bool),
+		handlers: make(map[string]method),
 	}
 }
 
@@ -60,22 +58,9 @@ func (s *Server) Close() error {
 	return err
 }
 
-func (s *Server) Manage(names ...string) {
-	for _, name := range names {
-		s.managed[strings.TrimSuffix(name, ".shim.remote")] = true
-	}
-}
-
-func (s *Server) CanOpen(name string) bool {
-	return name != "" && !s.managed[strings.TrimSuffix(name, ".shim.remote")]
-}
-
 func (s *Server) Handle(operation, service string, handler Handler) {
 	if _, ok := s.handlers[operation]; ok {
 		panic("duplicate proxy method " + operation)
-	}
-	if service != "" {
-		s.Manage(service)
 	}
 	s.handlers[operation] = method{service, handler}
 }

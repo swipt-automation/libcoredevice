@@ -7,7 +7,6 @@ import (
 	"net"
 	"time"
 
-	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/swipt-automation/libcoredevice"
 	"github.com/swipt-automation/libcoredevice/internal/plistconn"
 	"github.com/swipt-automation/libcoredevice/proxy"
@@ -81,9 +80,6 @@ func RegisterProxy(server *proxy.Server, device *coredevice.Device) {
 		var request vendRequest
 		if err := call.Decode(&request); err != nil {
 			return err
-		}
-		if request.Command != "VendContainer" && request.Command != "VendDocuments" {
-			return E.New("house_arrest: unknown command")
 		}
 		conn, err := request.open(ctx, device)
 		if err != nil {

@@ -3,7 +3,6 @@ package instproxy
 import (
 	"context"
 
-	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/swipt-automation/libcoredevice"
 	"github.com/swipt-automation/libcoredevice/apps"
 	"github.com/swipt-automation/libcoredevice/internal/plistconn"
@@ -45,18 +44,14 @@ func RegisterProxy(server *proxy.Server, device *coredevice.Device) {
 		}
 		var bundleID string
 		switch command["Command"] {
-		case "Browse":
-			return apply()
 		case "Install":
 			options, _ := command["ClientOptions"].(map[string]any)
 			bundleID, _ = options["CFBundleIdentifier"].(string)
 		case "Uninstall":
 			bundleID, _ = command["ApplicationIdentifier"].(string)
-		default:
-			return E.New("instproxy: unsupported command")
 		}
 		if bundleID == "" {
-			return E.New("instproxy: missing application identifier")
+			return apply()
 		}
 		return apps.Change(ctx, device, bundleID, apply)
 	})
