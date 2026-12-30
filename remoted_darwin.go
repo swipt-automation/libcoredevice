@@ -3,6 +3,8 @@
 package coredevice
 
 /*
+#cgo LDFLAGS: -framework CoreFoundation -framework Security
+#include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -119,6 +121,29 @@ static void remoted_cancel(xpc_connection_t conn) {
 static void remoted_release(xpc_connection_t conn) {
 	xpc_release(conn);
 }
+
+typedef void *(*sec_task_self_fn)(CFAllocatorRef);
+typedef CFTypeRef (*sec_task_entitlement_fn)(void *, CFStringRef, CFErrorRef *);
+
+static int remoted_has_entitlement(void) {
+	sec_task_self_fn create_self = (sec_task_self_fn)dlsym(RTLD_DEFAULT, "SecTaskCreateFromSelf");
+	sec_task_entitlement_fn copy_value = (sec_task_entitlement_fn)dlsym(RTLD_DEFAULT, "SecTaskCopyValueForEntitlement");
+	if (!create_self || !copy_value) {
+		return 0;
+	}
+	void *task = create_self(NULL);
+	if (!task) {
+		return 0;
+	}
+	CFTypeRef value = copy_value(task, CFSTR("com.apple.private.remoted.coredevice"), NULL);
+	CFRelease(task);
+	if (!value) {
+		return 0;
+	}
+	int allowed = CFGetTypeID(value) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)value);
+	CFRelease(value);
+	return allowed;
+}
 */
 import "C"
 
@@ -158,6 +183,10 @@ type remotedSession struct {
 	closeOnce    sync.Once
 	done         chan struct{}
 	err          error
+}
+
+func HasRemotedEntitlement() bool {
+	return C.remoted_has_entitlement() != 0
 }
 
 func DialRemoted(ctx context.Context, options RemotedOptions) (*Transport, error) {
