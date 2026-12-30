@@ -9,10 +9,6 @@ import (
 	"github.com/swipt-automation/libcoredevice/proxy"
 )
 
-func init() {
-	proxy.RegisterError("untrusted", ErrUntrusted)
-}
-
 type signalRequest struct {
 	PID    uint64
 	Signal syscall.Signal

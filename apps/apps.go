@@ -23,13 +23,10 @@ const (
 	errorCodeProcessUnknown = 10004
 
 	noSuchProcess = 3
-
-	// FBSOpenApplicationErrorCodeToString names code 3 Security (24A446
-	// FrontBoardServices 0x1a7d2512c, table 0x1e0fb6220).
-	openApplicationErrorDomain = "FBSOpenApplicationErrorDomain"
-	openApplicationSecurity    = 3
 )
 
+// Deprecated: FBSOpenApplicationErrorDomain 3 (Security) also covers invalid
+// signatures and inadequate entitlements (iOS 17.3.1 21D61 SpringBoard).
 var ErrUntrusted = E.New("the app or its developer is not trusted")
 
 type App struct {
@@ -146,9 +143,6 @@ func Launch(ctx context.Context, device *coredevice.Device, options LaunchOption
 	// process is still exiting fails with it (iOS 27.2 24B115).
 	if featureError, isFeatureError := errors.AsType[*coredevice.FeatureError](err); isFeatureError && options.TerminateExisting && featureError.Code == errorCodeProcessUnknown {
 		output, err = device.InvokeFeature(ctx, Service, launchFeature, input)
-	}
-	if featureError, isFeatureError := errors.AsType[*coredevice.FeatureError](err); isFeatureError && featureError.CausedBy(openApplicationErrorDomain, openApplicationSecurity) {
-		return 0, E.Cause1(ErrUntrusted, E.Cause(err, "apps: launch ", options.BundleID))
 	}
 	if err != nil {
 		return 0, E.Cause(err, "apps: launch ", options.BundleID)
