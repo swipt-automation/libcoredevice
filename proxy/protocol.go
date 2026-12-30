@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/swipt-automation/libcoredevice/internal/nserror"
@@ -17,6 +18,8 @@ const maxMessage = 64 << 20
 
 func config() *yamux.Config {
 	c := yamux.DefaultConfig()
+	c.EnableKeepAlive = false
+	c.ConnectionWriteTimeout = math.MaxInt64
 	c.LogOutput = io.Discard
 	c.WriteCoalesceDelay = 0
 	return c
