@@ -5,6 +5,7 @@ package pairing
 // MIT License, Copyright (c) Jackson Coxson.
 
 import (
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -44,10 +45,11 @@ const (
 )
 
 type ResponderOptions struct {
-	HostName string
-	OnPIN    func(pin string)
-	Previous *Record
-	Logger   logger.ContextLogger
+	HostName        string
+	OnPIN           func(pin string)
+	OnPINWithDevice func(pin string, deviceName string)
+	Previous        *Record
+	Logger          logger.ContextLogger
 }
 
 type Responder struct {
@@ -73,7 +75,7 @@ func NewResponder(options ResponderOptions) (*Responder, error) {
 		return nil, E.Cause(err, "responder: listen")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Responder{ctx: ctx, cancel: cancel, options: options, logger: options.Logger, listener: listener, identity: identity}, nil
+	return &Responder{ctx: ctx, cancel: cancel, options: options, logger: cmp.Or(options.Logger, logger.NOP()), listener: listener, identity: identity}, nil
 }
 
 func newIdentity(previous *Record) (*Record, error) {
@@ -204,9 +206,13 @@ func (r *Responder) Accept(ctx context.Context) (*Record, error) {
 	return result.record, result.err
 }
 
+func (r *Responder) hasPINCallback() bool {
+	return r.options.OnPIN != nil || r.options.OnPINWithDevice != nil
+}
+
 func (r *Responder) serve(state *acceptState, netConn net.Conn) {
 	r.logger.Debug("pairing connection from ", netConn.RemoteAddr())
-	if r.options.OnPIN == nil {
+	if !r.hasPINCallback() {
 		addresses, err := net.InterfaceAddrs()
 		if err != nil {
 			netConn.Close()
@@ -244,7 +250,7 @@ func (r *Responder) serve(state *acceptState, netConn net.Conn) {
 }
 
 func (r *Responder) pair(state *acceptState, c *conn) (record *Record, attempt uint64, err error) {
-	err = r.handshake(c)
+	peerName, err := r.handshake(c)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -256,7 +262,7 @@ func (r *Responder) pair(state *acceptState, c *conn) (record *Record, attempt u
 	if err != nil || m1.State() != 1 {
 		return nil, 0, E.New("unexpected pair-setup M1 ", hex.EncodeToString(data))
 	}
-	return r.pairSetup(state, c)
+	return r.pairSetup(state, c, peerName)
 }
 
 func (s *acceptState) isLast(attempt uint64) bool {
@@ -306,27 +312,28 @@ func (r *Responder) drain(c *conn) {
 
 // Handshake keys and option values match idevice PairableHost defaults
 // (idevice 3854a5d, idevice/src/remote_pairing/responder.rs:111-123, 181-246).
-func (r *Responder) handshake(c *conn) error {
+func (r *Responder) handshake(c *conn) (string, error) {
 	request, err := c.readPlain()
 	if err != nil {
-		return E.Cause(err, "read handshake")
+		return "", E.Cause(err, "read handshake")
 	}
 	handshake := lookupObject(request, "request", "_0", "handshake", "_0")
 	if handshake == nil {
-		return E.New("unexpected handshake request ", fmt.Sprint(request))
+		return "", E.New("unexpected handshake request ", fmt.Sprint(request))
 	}
 	r.logger.Debug("pairing handshake: ", fmt.Sprint(handshake))
 	if attempt, _ := lookup(handshake, "hostOptions", "attemptPairVerify").(bool); attempt {
-		return E.New("the device asked for pair-verify, which this responder does not support; only new pairings are accepted")
+		return "", E.New("the device asked for pair-verify, which this responder does not support; only new pairings are accepted")
 	}
-	return c.writePlain(object{"response": object{
+	peerName, _ := lookup(handshake, "peerDeviceInfo", "name").(string)
+	err = c.writePlain(object{"response": object{
 		"forRequestIdentifier": 0,
 		"_1": object{"handshake": object{"_0": object{
 			"wireProtocolVersion":                 responderWireProtocolVersion,
 			"minimumSupportedWireProtocolVersion": responderMinimumWireProtocol,
 			"deviceOptions": object{
 				"allowsPairSetup":                 true,
-				"allowsPinlessPairing":            r.options.OnPIN == nil,
+				"allowsPinlessPairing":            !r.hasPINCallback(),
 				"allowsIncomingTunnelConnections": false,
 				"allowsUpgradeOfLockdownPairings": false,
 				"allowsSharingSensitiveInfo":      false,
@@ -340,11 +347,12 @@ func (r *Responder) handshake(c *conn) error {
 			},
 		}}},
 	}})
+	return peerName, err
 }
 
-func (r *Responder) pairSetup(state *acceptState, c *conn) (*Record, uint64, error) {
+func (r *Responder) pairSetup(state *acceptState, c *conn, peerName string) (*Record, uint64, error) {
 	pin := pinlessSetupCode
-	if r.options.OnPIN != nil {
+	if r.hasPINCallback() {
 		number, err := rand.Int(rand.Reader, big.NewInt(1000000))
 		if err != nil {
 			return nil, 0, err
@@ -359,7 +367,9 @@ func (r *Responder) pairSetup(state *acceptState, c *conn) (*Record, uint64, err
 	}
 	state.attempt++
 	attempt := state.attempt
-	if r.options.OnPIN != nil {
+	if r.options.OnPINWithDevice != nil {
+		r.options.OnPINWithDevice(pin, peerName)
+	} else if r.options.OnPIN != nil {
 		r.options.OnPIN(pin)
 	}
 	state.access.Unlock()
@@ -382,7 +392,7 @@ func (r *Responder) pairSetupSteps(c *conn, server *srpServer) (*Record, error) 
 	if err != nil {
 		return nil, E.Cause(err, "send M2")
 	}
-	m3, err := readSetup(c, 3)
+	m3, err := readSetup(c, 3, nil)
 	if err != nil {
 		return nil, E.Cause(err, "read M3")
 	}
@@ -405,7 +415,7 @@ func (r *Responder) pairSetupSteps(c *conn, server *srpServer) (*Record, error) 
 	if err != nil {
 		return nil, err
 	}
-	m5, err := readSetup(c, 5)
+	m5, err := readSetup(c, 5, nil)
 	if err != nil {
 		return nil, E.Cause(err, "read M5")
 	}

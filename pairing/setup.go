@@ -5,6 +5,7 @@ package pairing
 // GPL-3.0, Copyright (c) doronz88.
 
 import (
+	"cmp"
 	"context"
 	"crypto/cipher"
 	"crypto/ed25519"
@@ -36,9 +37,13 @@ var (
 	controllerSignLabels = signLabels{"Pair-Setup-Controller-Sign-Salt", "Pair-Setup-Controller-Sign-Info"}
 )
 
+var ErrAuthentication = E.New("pairing: authentication failed")
+
 type SetupOptions struct {
-	HostName string
-	Logger   logger.ContextLogger
+	HostName          string
+	RequestPIN        func(ctx context.Context) (string, error)
+	OnAwaitingConsent func()
+	Logger            logger.ContextLogger
 }
 
 func Setup(ctx context.Context, netConn net.Conn, options SetupOptions) (*Record, error) {
@@ -47,7 +52,7 @@ func Setup(ctx context.Context, netConn net.Conn, options SetupOptions) (*Record
 		return nil, err
 	}
 	stop := context.AfterFunc(ctx, func() { netConn.Close() })
-	record, err := setup(newConn(netConn, originHost), options)
+	record, err := setup(ctx, newConn(netConn, originHost), options)
 	if !stop() && err == nil {
 		err = ctx.Err()
 	}
@@ -57,7 +62,8 @@ func Setup(ctx context.Context, netConn net.Conn, options SetupOptions) (*Record
 	return record, nil
 }
 
-func setup(c *conn, options SetupOptions) (*Record, error) {
+func setup(ctx context.Context, c *conn, options SetupOptions) (*Record, error) {
+	log := cmp.Or(options.Logger, logger.NOP())
 	err := c.writePlain(object{"request": object{"_0": object{"handshake": object{"_0": object{
 		"hostOptions":         object{"attemptPairVerify": false},
 		"wireProtocolVersion": clientWireProtocolVersion,
@@ -73,7 +79,7 @@ func setup(c *conn, options SetupOptions) (*Record, error) {
 	if handshake == nil {
 		return nil, E.New("pairing: unexpected handshake reply: ", fmt.Sprint(reply))
 	}
-	options.Logger.Debug("remote pairing handshake: ", fmt.Sprint(handshake))
+	log.Debug("remote pairing handshake: ", fmt.Sprint(handshake))
 	if allowed, _ := lookup(handshake, "deviceOptions", "allowsPairSetup").(bool); !allowed {
 		return nil, E.New("pairing: the device does not allow pair-setup here")
 	}
@@ -87,11 +93,19 @@ func setup(c *conn, options SetupOptions) (*Record, error) {
 	if err != nil {
 		return nil, E.Cause(err, "send M1")
 	}
-	m2, err := readSetup(c, 2)
+	m2, err := readSetup(c, 2, options.OnAwaitingConsent)
 	if err != nil {
 		return nil, E.Cause(err, "read M2")
 	}
-	client, err := newSRPClient(pinlessSetupCode, m2[tlv8.TypeSalt], m2[tlv8.TypePublicKey])
+	pin := pinlessSetupCode
+	allowsPinlessPairing, _ := lookup(handshake, "deviceOptions", "allowsPinlessPairing").(bool)
+	if !allowsPinlessPairing && options.RequestPIN != nil {
+		pin, err = options.RequestPIN(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+	client, err := newSRPClient(pin, m2[tlv8.TypeSalt], m2[tlv8.TypePublicKey])
 	if err != nil {
 		return nil, err
 	}
@@ -103,7 +117,7 @@ func setup(c *conn, options SetupOptions) (*Record, error) {
 	if err != nil {
 		return nil, E.Cause(err, "send M3")
 	}
-	m4, err := readSetup(c, 4)
+	m4, err := readSetup(c, 4, nil)
 	if err != nil {
 		return nil, E.Cause(err, "read M4")
 	}
@@ -129,7 +143,7 @@ func setup(c *conn, options SetupOptions) (*Record, error) {
 	if err != nil {
 		return nil, E.Cause(err, "send M5")
 	}
-	m6, err := readSetup(c, 6)
+	m6, err := readSetup(c, 6, nil)
 	if err != nil {
 		return nil, E.Cause(err, "read M6")
 	}
@@ -137,19 +151,19 @@ func setup(c *conn, options SetupOptions) (*Record, error) {
 	if err != nil {
 		return nil, E.Cause(err, "decrypt M6")
 	}
-	err = parseDeviceIdentity(plaintext, record, options.Logger)
+	err = parseDeviceIdentity(plaintext, record, log)
 	if err != nil {
 		return nil, E.Cause(err, "parse M6")
 	}
 	if record.DeviceUDID == "" {
 		record.DeviceUDID, _ = lookup(handshake, "peerDeviceInfo", "udid").(string)
 	}
-	options.Logger.Info("paired with ", record.DeviceName, " (", record.DeviceUDID, ")")
+	log.Info("paired with ", record.DeviceName, " (", record.DeviceUDID, ")")
 	return record, nil
 }
 
-func readSetup(c *conn, state byte) (tlv8.Values, error) {
-	data, err := c.readPairingData()
+func readSetup(c *conn, state byte, onAwaitingConsent func()) (tlv8.Values, error) {
+	data, err := c.readPairingDataWithConsent(onAwaitingConsent)
 	if err != nil {
 		return nil, err
 	}
@@ -158,6 +172,9 @@ func readSetup(c *conn, state byte) (tlv8.Values, error) {
 		return nil, err
 	}
 	if code, failed := values.Error(); failed {
+		if code == tlv8.ErrorAuthentication {
+			return nil, ErrAuthentication
+		}
 		return nil, E.New("pairing: the device reported ", tlv8.ErrorString(code))
 	}
 	if values.State() != state {

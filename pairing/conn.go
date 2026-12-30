@@ -178,6 +178,10 @@ func (e *RejectedError) Error() string {
 }
 
 func (c *conn) readPairingData() ([]byte, error) {
+	return c.readPairingDataWithConsent(nil)
+}
+
+func (c *conn) readPairingDataWithConsent(onAwaitingConsent func()) ([]byte, error) {
 	for {
 		message, err := c.readPlain()
 		if err != nil {
@@ -194,6 +198,9 @@ func (c *conn) readPairingData() ([]byte, error) {
 			return nil, ErrVerifyFailed
 		}
 		if lookup(event, "awaitingUserConsent") != nil {
+			if onAwaitingConsent != nil {
+				onAwaitingConsent()
+			}
 			continue
 		}
 		data, err := lookupBytes(event, "pairingData", "_0", "data")
