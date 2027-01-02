@@ -5,6 +5,8 @@ import (
 	"cmp"
 	"context"
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -20,7 +22,20 @@ const (
 	messagePlist    = 8
 )
 
-var ErrUnavailable = E.New("usbmuxd: connect")
+// usbmuxd answers ReadPairRecord with this number when it keeps no record for
+// the device (macOS 27.3.1 26C91).
+const resultNoPairRecord resultError = 2
+
+var (
+	ErrUnavailable  = E.New("usbmuxd: connect")
+	ErrNoPairRecord = E.New("usbmuxd: no pair record")
+)
+
+type resultError uint64
+
+func (e resultError) Error() string {
+	return fmt.Sprint("failed with ", uint64(e))
+}
 
 type Device struct {
 	ID         uint64
@@ -146,7 +161,7 @@ func (c *Client) request(ctx context.Context, conn net.Conn, message map[string]
 		return nil, E.Cause(err, "usbmuxd: decode ", message["MessageType"])
 	}
 	if number, failed := result["Number"].(uint64); failed && number != 0 {
-		return nil, E.New("usbmuxd: ", message["MessageType"], " failed with ", number)
+		return nil, E.Cause(resultError(number), "usbmuxd: ", message["MessageType"])
 	}
 	return result, nil
 }
@@ -190,12 +205,15 @@ func (c *Client) ListDevices(ctx context.Context) ([]Device, error) {
 func (c *Client) ReadPairRecord(ctx context.Context, udid string) ([]byte, error) {
 	conn, reply, err := c.open(ctx, map[string]any{"MessageType": "ReadPairRecord", "PairRecordID": udid})
 	if err != nil {
+		if errors.Is(err, resultNoPairRecord) {
+			return nil, E.Cause1(ErrNoPairRecord, err)
+		}
 		return nil, err
 	}
 	_ = conn.Close()
 	data, _ := reply["PairRecordData"].([]byte)
 	if len(data) == 0 {
-		return nil, E.New("usbmuxd: no pair record for ", udid)
+		return nil, E.Cause(ErrNoPairRecord, udid)
 	}
 	return data, nil
 }

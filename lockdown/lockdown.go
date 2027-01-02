@@ -23,7 +23,10 @@ const Port = 62078
 // pymobiledevice3/remote/tunnel_service.py:1370-1393).
 const RemotePairing = "com.apple.dt.remotepairingdeviced.lockdown"
 
-var ErrInvalidService = E.New("InvalidService")
+var (
+	ErrInvalidService = E.New("InvalidService")
+	ErrInvalidHostID  = E.New("InvalidHostID")
+)
 
 type Options struct {
 	ClientName string
@@ -164,8 +167,11 @@ func (c *Client) request(ctx context.Context, conn *plistconn.Conn, request stri
 		return nil, E.Cause(err, "lockdown ", request)
 	}
 	if failure, failed := reply["Error"]; failed {
-		if failure == "InvalidService" {
+		switch failure {
+		case "InvalidService":
 			return nil, E.Cause(ErrInvalidService, "lockdown ", request)
+		case "InvalidHostID":
+			return nil, E.Cause(ErrInvalidHostID, "lockdown ", request)
 		}
 		return nil, E.New("lockdown ", request, ": ", fmt.Sprint(failure))
 	}
